@@ -86,6 +86,7 @@ log = logging.getLogger('mail.log')
 BOGUS_LIMIT = 5
 CALL_LIMIT_DEFAULT = 20
 DATA_SIZE_DEFAULT = 2**25  # Where does this number come from, I wonder...
+BDAT_READ_SEGMENT = 2**14  # 16 KiB; bounds memory used while draining a chunk
 EMPTY_BARR = bytearray()
 EMPTYBYTES = b''
 MISSING = _Missing.MISSING
@@ -200,6 +201,8 @@ class Envelope:
         self.mail_from: Optional[str] = None
         self.mail_options: List[str] = []
         self.smtp_utf8 = False
+        self.smtp_chunking = False
+        """True when this message was received via BDAT (CHUNKING/BINARYMIME)"""
         self.content: Union[None, bytes, str] = None
         self.original_content: Optional[bytes] = None
         self.rcpt_tos: List[str] = []
@@ -326,6 +329,7 @@ class SMTP(asyncio.StreamReaderProtocol):
             data_size_limit: Optional[int] = DATA_SIZE_DEFAULT,
             enable_SMTPUTF8: bool = False,
             decode_data: bool = False,
+            enable_CHUNKING: bool = False,
             hostname: Optional[str] = None,
             ident: Optional[str] = None,
             tls_context: Optional[ssl.SSLContext] = None,
@@ -351,6 +355,23 @@ class SMTP(asyncio.StreamReaderProtocol):
         self.data_size_limit = data_size_limit
         self.enable_SMTPUTF8 = enable_SMTPUTF8
         self._decode_data = decode_data
+        # BINARYMIME/BDAT delivers raw, undecoded bytes; the two options are
+        # mutually exclusive.
+        if enable_CHUNKING and decode_data:
+            raise ValueError(
+                "enable_CHUNKING cannot be used together with decode_data=True"
+            )
+        self.enable_CHUNKING = enable_CHUNKING
+        # BDAT transaction state.  A BDAT "envelope" starts at the first BDAT
+        # command and ends at BDAT ... LAST (or RSET); until then only BDAT,
+        # RSET, and QUIT are accepted.
+        self._bdat_active: bool = False
+        # Set when a chunked transaction died (e.g. over size limit).  The
+        # already-received (or still arriving) bytes are discarded and the
+        # server waits for RSET before another command is accepted.
+        self._bdat_aborted: bool = False
+        self._bdat_chunks: List[bytes] = []
+        self._bdat_num_bytes: int = 0
         self.command_size_limits.clear()
         if hostname:
             self.hostname = hostname
@@ -449,6 +470,10 @@ class SMTP(asyncio.StreamReaderProtocol):
             for m in dir(self)
             if m.startswith("smtp_")
         }
+        if not enable_CHUNKING:
+            # Preserve legacy behavior: an unknown command, counted against
+            # the bogus-command budget, instead of a registered-but-refused one.
+            self._smtp_methods.pop("BDAT", None)
 
         self._call_limit_default: int
         if command_call_limit is None:
@@ -593,7 +618,15 @@ class SMTP(asyncio.StreamReaderProtocol):
 
     def _set_rset_state(self):
         """Reset all state variables except the greeting."""
+        self._reset_bdat_state()
         self._set_post_data_state()
+
+    def _reset_bdat_state(self) -> None:
+        """Discard an in-progress (or aborted) BDAT transaction."""
+        self._bdat_active = False
+        self._bdat_aborted = False
+        self._bdat_chunks *= 0
+        self._bdat_num_bytes = 0
 
     async def push(self, status: AnyStr):
         if isinstance(status, str):
@@ -729,6 +762,15 @@ class SMTP(asyncio.StreamReaderProtocol):
                     # RFC3207 part 4
                     await self.push('530 Must issue a STARTTLS command first')
                     continue
+                if (self._bdat_active or self._bdat_aborted) \
+                        and command not in {"BDAT", "RSET", "QUIT"}:
+                    # RFC 3030: between the first BDAT and BDAT ... LAST only
+                    # BDAT/RSET/QUIT are valid.  The same restriction applies
+                    # while waiting for RSET after an aborted transaction.
+                    await self.push(
+                        '503 Error: bad sequence of commands; send RSET first'
+                    )
+                    continue
 
                 if self._enforce_call_limit:
                     budget = call_limit[command]
@@ -857,6 +899,9 @@ class SMTP(asyncio.StreamReaderProtocol):
             self.command_size_limits['MAIL'] += 26
         if not self._decode_data:
             response.append('250-8BITMIME')
+        if self.enable_CHUNKING:
+            response.append('250-CHUNKING')
+            response.append('250-BINARYMIME')
         if self.enable_SMTPUTF8:
             response.append('250-SMTPUTF8')
             self.command_size_limits['MAIL'] += 10
@@ -1312,9 +1357,15 @@ class SMTP(asyncio.StreamReaderProtocol):
             return
         if not self._decode_data:
             body = params.pop('BODY', '7BIT')
-            if body not in ['7BIT', '8BITMIME']:
+            if self.enable_CHUNKING:
+                valid_bodies = ['7BIT', '8BITMIME', 'BINARYMIME']
+            else:
+                valid_bodies = ['7BIT', '8BITMIME']
+            if body not in valid_bodies:
                 await self.push(
-                    '501 Error: BODY can only be one of 7BIT, 8BITMIME')
+                    '501 Error: BODY can only be one of '
+                    + ', '.join(valid_bodies)
+                )
                 return
         smtputf8 = params.pop('SMTPUTF8', False)
         if not isinstance(smtputf8, bool):
@@ -1425,6 +1476,11 @@ class SMTP(asyncio.StreamReaderProtocol):
         if arg:
             await self.push('501 Syntax: DATA')
             return
+        if 'BODY=BINARYMIME' in (self.envelope.mail_options or []):
+            # RFC 3030: a BINARYMIME transaction can only use BDAT.
+            await self.push(
+                '503 Error: BINARYMIME envelope requires BDAT')
+            return
 
         await self.push('354 End data with <CR><LF>.<CR><LF>')
         data: List[bytearray] = []
@@ -1521,30 +1577,172 @@ class SMTP(asyncio.StreamReaderProtocol):
         self.envelope.content = content
         self.envelope.original_content = original_content
 
-        # Call the new API first if it's implemented.
-        if "DATA" in self._handle_hooks:
-            status = await self._call_handler_hook('DATA')
-        else:
-            # Backward compatibility.
-            status = MISSING
-            if hasattr(self.event_handler, 'process_message'):
-                warn('Use handler.handle_DATA() instead of .process_message()',
-                     DeprecationWarning)
-                assert self.session is not None
-                args = (self.session.peer, self.envelope.mail_from,
-                        self.envelope.rcpt_tos, self.envelope.content)
-                if inspect.iscoroutinefunction(
-                        self.event_handler.process_message):
-                    status = await self.event_handler.process_message(*args)
-                else:
-                    status = self.event_handler.process_message(*args)
-                # The deprecated API can return None which means, return the
-                # default status.  Don't worry about coverage for this case as
-                # it's a deprecated API that will go away after 1.0.
-                if status is None:                  # pragma: nocover
-                    status = MISSING
+        status = await self._invoke_data_hook()
         self._set_post_data_state()
         await self.push('250 OK' if status is MISSING else status)
+
+    async def _invoke_data_hook(self) -> Any:
+        """
+        Deliver the current envelope through the handler's DATA entry point.
+        Shared by the classic DATA command and the BDAT ... LAST handoff, so
+        both transport mechanisms invoke handle_DATA() exactly once with the
+        same envelope semantics.
+        """
+        # Call the new API first if it's implemented.
+        if "DATA" in self._handle_hooks:
+            return await self._call_handler_hook('DATA')
+        # Backward compatibility.
+        status: Any = MISSING
+        if hasattr(self.event_handler, 'process_message'):
+            warn('Use handler.handle_DATA() instead of .process_message()',
+                 DeprecationWarning)
+            assert self.session is not None
+            assert self.envelope is not None
+            args = (self.session.peer, self.envelope.mail_from,
+                    self.envelope.rcpt_tos, self.envelope.content)
+            if inspect.iscoroutinefunction(
+                    self.event_handler.process_message):
+                status = await self.event_handler.process_message(*args)
+            else:
+                status = self.event_handler.process_message(*args)
+            # The deprecated API can return None which means, return the
+            # default status.  Don't worry about coverage for this case as
+            # it's a deprecated API that will go away after 1.0.
+            if status is None:                  # pragma: nocover
+                status = MISSING
+        return status
+
+    @syntax('BDAT n [LAST]', when='enable_CHUNKING')
+    async def smtp_BDAT(self, arg: Optional[str]) -> None:
+        # RFC 3030 (CHUNKING) and RFC 3031 (BINARYMIME).
+        assert self.envelope is not None
+        if not self.enable_CHUNKING:
+            # Should normally be filtered out by the command dispatch table,
+            # but stay defensive if a subclass exposes the method anyway.
+            await self.push('500 Error: command "BDAT" not recognized')
+            return
+        # Parse "BDAT n [LAST]".  n is a non-negative decimal integer.
+        if arg is None:
+            await self._bdat_syntax_error_and_close()
+            return
+        tokens = arg.split()
+        if (len(tokens) not in (1, 2)
+                or not tokens[0].isdigit()
+                or (len(tokens) == 2 and tokens[1].upper() != 'LAST')):
+            await self._bdat_syntax_error_and_close()
+            return
+        chunk_size = int(tokens[0])
+        is_last = len(tokens) == 2
+        assert self.session is not None
+        if not self.session.extended_smtp:
+            # BDAT is an ESMTP extension; refuse and consume the body bytes
+            # so they cannot be interpreted as commands.
+            await self._drain_bdat_chunk(chunk_size)
+            await self.push(
+                '503 Error: send EHLO first; BDAT requires ESMTP')
+            return
+        # A waiting-for-RSET transaction: every (otherwise legal) BDAT still
+        # has its body drained by length, then gets 503.  Body bytes must
+        # never reach the command parser.
+        if self._bdat_aborted:
+            await self._drain_bdat_chunk(chunk_size)
+            await self.push('503 Error: transaction aborted; send RSET first')
+            return
+        # A legal BDAT without an established envelope: discard the body and
+        # answer 503 (RFC 3030 § 4).
+        if not self._bdat_active and (
+                not self.envelope.mail_from or not self.envelope.rcpt_tos):
+            await self._drain_bdat_chunk(chunk_size)
+            await self.push('503 Error: need MAIL and RCPT commands')
+            return
+        self._bdat_active = True
+        over_limit = bool(
+            self.data_size_limit
+            and self._bdat_num_bytes + chunk_size > self.data_size_limit
+        )
+        if over_limit:
+            # Read the entire announced chunk first (RFC 3030), then fail.
+            await self._drain_bdat_chunk(chunk_size)
+            self._bdat_chunks *= 0
+            self._bdat_num_bytes = 0
+            self._bdat_aborted = True
+            await self.push('552 Error: Too much mail data')
+            return
+        eof = await self._read_bdat_into(chunk_size, self._bdat_chunks)
+        if eof:
+            # Peer went away mid-chunk: nothing is delivered.
+            self._reset_bdat_state()
+            assert self.transport is not None
+            self.transport.close()
+            return
+        self._bdat_num_bytes += chunk_size
+        # Keep the exact byte sequence; no dot-stripping, no newline fixups.
+        if not is_last:
+            await self.push('250 OK')
+            return
+        # LAST: hand the assembled message to the existing DATA handler.
+        original_content = EMPTYBYTES.join(self._bdat_chunks)
+        self._reset_bdat_state()
+        # CHUNKING implies decode_data=False, so content stays raw bytes.
+        self.envelope.content = original_content
+        self.envelope.original_content = original_content
+        self.envelope.smtp_chunking = True
+        try:
+            status = await self._invoke_data_hook()
+        finally:
+            # A handler failure must not leak this message into the next one.
+            self._set_post_data_state()
+        await self.push('250 OK' if status is MISSING else status)
+
+    async def _bdat_syntax_error_and_close(self) -> None:
+        # A malformed BDAT length is fatal: we cannot know where the body
+        # ends, so reply 501 and drop the connection.
+        await self.push('501 Syntax: BDAT n [LAST]')
+        assert self._handler_coroutine is not None
+        self._handler_coroutine.cancel()
+        assert self.transport is not None
+        self.transport.close()
+
+    async def _read_bdat_into(self, size: int, sink: List[bytes]) -> bool:
+        """
+        Read exactly *size* body bytes in bounded segments, appending each
+        segment directly to *sink*.  Even a huge announced chunk never makes
+        the stream reader allocate more than BDAT_READ_SEGMENT at a time.
+
+        :return: True if the peer disconnected before *size* bytes arrived,
+            False when the full chunk was read.
+        """
+        remaining = size
+        while remaining > 0:
+            try:
+                part = await self._reader.read(
+                    min(BDAT_READ_SEGMENT, remaining))
+            except asyncio.CancelledError:
+                log.info('Connection lost during BDAT')
+                self._writer.close()
+                raise
+            if not part:
+                # EOF before the announced number of bytes arrived.
+                return True
+            sink.append(part)
+            remaining -= len(part)
+        return False
+
+    async def _drain_bdat_chunk(self, size: int) -> None:
+        """Discard exactly *size* body bytes; body never enters command parse."""
+        remaining = size
+        while remaining > 0:
+            try:
+                part = await self._reader.read(
+                    min(BDAT_READ_SEGMENT, remaining))
+            except asyncio.CancelledError:
+                log.info('Connection lost during BDAT drain')
+                self._writer.close()
+                raise
+            if not part:
+                # Peer vanished; nothing further to drain.
+                return
+            remaining -= len(part)
 
     # Commands that have not been implemented.
     async def smtp_EXPN(self, arg: str):

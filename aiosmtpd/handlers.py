@@ -122,6 +122,10 @@ class Proxy:
     async def handle_DATA(
         self, server: SMTPServer, session: SMTPSession, envelope: SMTPEnvelope
     ) -> str:
+        if envelope.smtp_chunking:
+            # Chunked message: relay the identical byte sequence with BDAT and
+            # do not touch the body (no X-Peer, no dot-stuffing, no EOL fixup).
+            return self._deliver_chunked(envelope)
         if isinstance(envelope.content, str):
             content = envelope.original_content
         else:
@@ -145,6 +149,64 @@ class Proxy:
         # TBD: what to do with refused addresses?
         log.info("we got some refusals: %s", refused)
         return "250 OK"
+
+    def _deliver_chunked(self, envelope: SMTPEnvelope) -> str:
+        """
+        Relay a CHUNKING/BINARYMIME message to the next hop using BDAT,
+        preserving the exact bytes received.  The next hop must advertise both
+        CHUNKING and BINARYMIME, otherwise the message is refused with 554 and
+        no body bytes are sent.  Failures of the final chunk are reported back
+        with the same status code; network failures become 451.  There is no
+        fallback to DATA and no automatic retry.
+        """
+        content: Union[str, bytes, None] = envelope.original_content
+        if content is None:
+            content = envelope.content
+        assert isinstance(content, bytes)
+        assert envelope.mail_from is not None
+        assert all(r is not None for r in envelope.rcpt_tos)
+        mail_from = envelope.mail_from
+        rcpt_tos = list(envelope.rcpt_tos)
+        try:
+            with smtplib.SMTP(self._hostname, self._port) as client:
+                code, esmtp_msg = client.ehlo()
+                if code != 250:
+                    return f"{code} {esmtp_msg.decode('ascii', 'replace')}"
+                extensions = client.esmtp_features
+                if not (
+                    "chunking" in extensions and "binarymime" in extensions
+                ):
+                    # Do not send any body; do not fall back to DATA.
+                    return (
+                        "554 Next hop does not support CHUNKING/BINARYMIME"
+                    )
+                binary_mime = "BODY=BINARYMIME" in (envelope.mail_options or [])
+                mail_options = ["BODY=BINARYMIME"] if binary_mime else []
+                code, msg = client.mail(mail_from, tuple(mail_options))
+                if code != 250:
+                    return f"{code} {msg.decode('ascii', 'replace')}"
+                for rcpt in rcpt_tos:
+                    code, msg = client.rcpt(rcpt)
+                    if code != 250 and code != 251:
+                        return f"{code} {msg.decode('ascii', 'replace')}"
+                # Send the identical byte sequence in a single final chunk.
+                client.putcmd("BDAT", str(len(content)) + " LAST")
+                client.send(content)
+                code, msg = client.getreply()
+                if code != 250:
+                    # Propagate the next hop's failure code verbatim.
+                    return f"{code} {msg.decode('ascii', 'replace')}"
+                return "250 OK"
+        except (OSError, smtplib.SMTPException) as error:
+            log.exception("got %s during chunked relay", error.__class__)
+            errcode = getattr(error, "smtp_code", None)
+            if isinstance(errcode, int):
+                errmsg = getattr(error, "smtp_error", b"")
+                if isinstance(errmsg, bytes):
+                    errmsg = errmsg.decode("ascii", "replace")
+                return f"{errcode} {errmsg}"
+            # Network interruption / broken connection: transient failure.
+            return "451 Relay failure: network error"
 
     def _deliver(
         self,

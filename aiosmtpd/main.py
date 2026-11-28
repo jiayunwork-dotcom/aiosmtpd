@@ -85,6 +85,17 @@ def _parser() -> ArgumentParser:
         help="""Enable the ``SMTPUTF8`` extension as defined in RFC 6531.""",
     )
     parser.add_argument(
+        "--chunking",
+        default=False,
+        action="store_true",
+        help=(
+            "Enable the ``CHUNKING`` and ``BINARYMIME`` extensions as defined "
+            "in RFC 3030 and RFC 3031, accepting the ``BDAT`` command. "
+            "Bodies are then length-framed and delivered with their exact "
+            "bytes (no dot-stripping or newline conversion)."
+        ),
+    )
+    parser.add_argument(
         "-d",
         "--debug",
         default=0,
@@ -245,6 +256,7 @@ def main(args: Optional[Sequence[str]] = None) -> None:
         ns.handler,
         data_size_limit=ns.size,
         enable_SMTPUTF8=ns.smtputf8,
+        enable_CHUNKING=ns.chunking,
         tls_context=tls_context,
         require_starttls=ns.requiretls,
     )

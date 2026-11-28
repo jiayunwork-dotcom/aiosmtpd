@@ -159,8 +159,8 @@ aiosmtpd.smtp
    For more information, please refer to the :ref:`auth` page.
 
 .. class:: SMTP(handler, *, data_size_limit=33554432, enable_SMTPUTF8=False, \
-   decode_data=False, hostname=None, ident=None, tls_context=None, \
-   require_starttls=False, timeout=300, auth_required=False, \
+   decode_data=False, enable_CHUNKING=False, hostname=None, ident=None, \
+   tls_context=None, require_starttls=False, timeout=300, auth_required=False, \
    auth_require_tls=True, auth_exclude_mechanism=None, auth_callback=None, \
    authenticator=None, command_call_limit=None, \
    proxy_protocol_timeout=None, \
@@ -197,6 +197,28 @@ aiosmtpd.smtp
       When ``True``, attempts to decode byte content in the ``DATA`` command,
       assigning the string value to the :ref:`envelope's <sessions_and_envelopes>`
       ``content`` attribute.
+
+   .. py:attribute:: enable_CHUNKING
+      :type: bool
+      :value: False
+
+      When ``True``, advertises the ESMTP ``CHUNKING`` and ``BINARYMIME``
+      extensions (:rfc:`3030`, :rfc:`3031`) and accepts the ``BDAT`` command.
+      Message bodies are received in length-framed chunks, so the exact bytes
+      are preserved: no dot-stripping, no end-of-data scanning, and no newline
+      conversion.  A ``MAIL`` command may then carry ``BODY=BINARYMIME``; such
+      an envelope can only be completed with ``BDAT ... LAST`` and rejects the
+      classic ``DATA`` command.  Because BDAT content is always raw bytes,
+      enabling this together with *decode_data* raises ``ValueError``.
+
+      While a chunked message is in progress only ``BDAT``, ``RSET``, and
+      ``QUIT`` are accepted; any other command gets ``503`` and the bytes
+      already received are retained.  ``RSET`` discards the partial message.
+      If the accumulated bytes exceed *data_size_limit*, the offending chunk
+      is fully read, then ``552`` is returned and the transaction waits for
+      ``RSET``; further ``BDAT`` bodies are drained by length and answered
+      with ``503`` so body bytes can never be parsed as commands.  A
+      half-received chunk (peer disconnect) is never delivered.
 
    .. py:attribute:: hostname
       :type: Optional[str]

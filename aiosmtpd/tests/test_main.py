@@ -239,6 +239,7 @@ class TestParseArgs:
         assert args.setuid is True
         assert args.size is None
         assert args.smtputf8 is False
+        assert args.chunking is False
         assert args.smtpscert is None
         assert args.smtpskey is None
         assert args.tlscert is None
@@ -325,6 +326,11 @@ class TestParseArgs:
         mocker.patch("aiosmtpd.main.PROGRAM", "smtpd")
         parser, args = parseargs(("--no-requiretls",))
         assert args.requiretls is False
+
+    def test_chunking(self, mocker):
+        mocker.patch("aiosmtpd.main.PROGRAM", "smtpd")
+        parser, args = parseargs(("--chunking",))
+        assert args.chunking is True
 
     @pytest.mark.parametrize(
         ("certfile_present", "keyfile_present", "expect"),

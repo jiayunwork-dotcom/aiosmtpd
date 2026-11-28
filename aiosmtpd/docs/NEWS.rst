@@ -7,6 +7,24 @@
 1.4.7 (aiosmtpd-next)
 =====================
 
+Added
+-----
+
+* Optional CHUNKING/BINARYMIME support (RFC 3030/3031), enabled with the new
+  ``enable_CHUNKING`` argument of :class:`aiosmtpd.smtp.SMTP` (off by
+  default).  ``BDAT`` chunks are length-framed, so message bodies keep their
+  exact bytes; dot lines and SMTP-looking text inside a body can no longer be
+  interpreted as a new command or a new message.  ``BDAT ... LAST`` hands the
+  assembled bytes to the existing ``handle_DATA`` hook once, and a mid-stream
+  disconnect never delivers.  ``enable_CHUNKING`` cannot be combined with
+  ``decode_data=True`` (raises ``ValueError``).
+* The :class:`aiosmtpd.handlers.Proxy` handler now forwards chunked messages
+  to the next hop with ``BDAT`` without inserting ``X-Peer`` or altering the
+  body.  The next hop must advertise both ``CHUNKING`` and ``BINARYMIME``;
+  otherwise the message is refused with ``554`` and no body is sent.  Final
+  chunk failures are relayed with the same status code, network interruptions
+  become ``451``, and there is no fallback to ``DATA`` and no retry.
+
 Fixed/Improved
 --------------
 

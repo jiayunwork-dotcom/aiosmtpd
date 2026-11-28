@@ -357,6 +357,16 @@ The following built-in handlers can be imported from :mod:`aiosmtpd.handlers`:
       Do not confuse this class with `the PROXY Protocol`_;
       they are two totally different things.
 
+   Messages received via classic ``DATA`` keep the legacy behavior, including
+   insertion of an ``X-Peer`` header.  Messages received via ``BDAT`` (when the
+   server runs with ``enable_CHUNKING=True``) are relayed with ``BDAT`` and
+   byte-for-byte identical content, without an ``X-Peer`` header.  The next
+   hop must advertise both ``CHUNKING`` and ``BINARYMIME``; if it does not,
+   the message is refused with ``554`` and no body is sent.  A rejection of
+   the final chunk is returned to the client with the same status code, while
+   a network failure becomes ``451``.  There is no fallback to ``DATA`` and no
+   automatic retry.
+
 .. py:class:: Sink
 
    This class just consumes and discards messages.

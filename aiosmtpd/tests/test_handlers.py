@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import socket
 import sys
 from email.message import Message as Em_Message
 from io import StringIO
@@ -301,6 +302,61 @@ def proxy_decoding_controller(
     #
     yield proxy_controller
     #
+    proxy_controller.stop()
+
+
+@pytest.fixture
+def chunking_upstream_controller(get_controller) -> Generator[Controller, None, None]:
+    upstream_handler = DataHandler()
+    upstream_controller = get_controller(
+        upstream_handler, port=9041, enable_CHUNKING=True
+    )
+    upstream_controller.start()
+    yield upstream_controller
+    upstream_controller.stop()
+
+
+@pytest.fixture
+def plain_upstream_controller(get_controller) -> Generator[Controller, None, None]:
+    upstream_handler = DataHandler()
+    upstream_controller = get_controller(upstream_handler, port=9042)
+    upstream_controller.start()
+    yield upstream_controller
+    upstream_controller.stop()
+
+
+@pytest.fixture
+def chunking_proxy_controller(
+    chunking_upstream_controller, get_controller
+) -> Generator[Union[Controller, KnowsUpstream], None, None]:
+    proxy_handler = Proxy(
+        chunking_upstream_controller.hostname,
+        chunking_upstream_controller.port,
+    )
+    proxy_controller = get_controller(
+        proxy_handler, enable_CHUNKING=True, decode_data=False
+    )
+    proxy_controller.upstream = chunking_upstream_controller
+    proxy_controller.start()
+    Global.set_addr_from(proxy_controller)
+    yield proxy_controller
+    proxy_controller.stop()
+
+
+@pytest.fixture
+def plain_upstream_proxy_controller(
+    plain_upstream_controller, get_controller
+) -> Generator[Union[Controller, KnowsUpstream], None, None]:
+    proxy_handler = Proxy(
+        plain_upstream_controller.hostname, plain_upstream_controller.port
+    )
+    proxy_controller = get_controller(
+        proxy_handler, enable_CHUNKING=True, decode_data=False
+    )
+    proxy_controller.upstream = plain_upstream_controller
+    proxy_controller.start()
+    Global.set_addr_from(proxy_controller)
+    yield proxy_controller
     proxy_controller.stop()
 
 
@@ -826,6 +882,109 @@ class TestProxyMocked:
                 break
         else:
             pytest.fail("Can't find log entry")
+
+
+class _RawBdatClient:
+    """Tiny raw-socket SMTP client able to send BDAT frames."""
+
+    def __init__(self, host: str, port: int):
+        self.sock = socket.create_connection((host, port))
+        self._buf = b""
+
+    def close(self) -> None:
+        self.sock.close()
+
+    def __enter__(self) -> "_RawBdatClient":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def reply(self) -> bytes:
+        while True:
+            idx = self._buf.find(b"\r\n")
+            if idx >= 0:
+                line, self._buf = self._buf[:idx], self._buf[idx + 2:]
+                if len(line) >= 4 and line[3:4] == b" ":
+                    return line + b"\r\n"
+                continue
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError
+            self._buf += chunk
+
+    def command(self, text: bytes) -> bytes:
+        self.sock.sendall(text + b"\r\n")
+        return self.reply()
+
+    def bdat(self, data: bytes, last: bool = False) -> bytes:
+        suffix = b" LAST" if last else b""
+        self.sock.sendall(
+            b"BDAT " + str(len(data)).encode("ascii") + suffix + b"\r\n" + data
+        )
+        return self.reply()
+
+    def begin_binarymail(self) -> None:
+        assert self.reply().startswith(b"220")
+        assert self.command(b"EHLO example.com").startswith(b"250")
+        assert self.command(
+            b"MAIL FROM:<anne@example.com> BODY=BINARYMIME"
+        ).startswith(b"250")
+        assert self.command(b"RCPT TO:<bart@example.com>").startswith(b"250")
+
+
+class TestProxyChunking:
+    BODY = (
+        b"From: Anne Person <anne@example.com>\r\n"
+        b"To: Bart Person <bart@example.com>\r\n"
+        b"Subject: chunked\r\n"
+        b"\r\n"
+        b"line one\n.\r\n"
+        b"\x00\xffbinary tail"
+    )
+
+    def test_chunked_relay_preserves_bytes(
+        self, chunking_proxy_controller
+    ):
+        controller = chunking_proxy_controller
+        with _RawBdatClient(controller.hostname, controller.port) as raw:
+            raw.begin_binarymail()
+            assert raw.bdat(self.BODY[:10]).startswith(b"250")
+            assert raw.bdat(self.BODY[10:], last=True).startswith(b"250")
+        upstream = controller.upstream
+        upstream_handler = upstream.handler
+        assert isinstance(upstream_handler, DataHandler)
+        # Identical bytes, no X-Peer insertion, chunked identity preserved.
+        assert upstream_handler.content == self.BODY
+        assert upstream_handler.original_content == self.BODY
+        assert b"X-Peer" not in upstream_handler.content
+
+    def test_chunked_relay_refused_without_extensions(
+        self, plain_upstream_proxy_controller
+    ):
+        controller = plain_upstream_proxy_controller
+        with _RawBdatClient(controller.hostname, controller.port) as raw:
+            raw.begin_binarymail()
+            rslt = raw.bdat(self.BODY, last=True)
+            assert rslt.startswith(b"554")
+        upstream = controller.upstream
+        upstream_handler = upstream.handler
+        assert isinstance(upstream_handler, DataHandler)
+        # No body was delivered to the non-CHUNKING next hop.
+        assert upstream_handler.content is None
+
+    def test_chunked_failure_isolated_per_connection(
+        self, plain_upstream_proxy_controller
+    ):
+        controller = plain_upstream_proxy_controller
+        with _RawBdatClient(controller.hostname, controller.port) as raw:
+            raw.begin_binarymail()
+            assert raw.bdat(self.BODY, last=True).startswith(b"554")
+        # A new connection still greets and accepts commands normally.
+        with _RawBdatClient(controller.hostname, controller.port) as raw:
+            assert raw.reply().startswith(b"220")
+            assert raw.command(b"EHLO example.com").startswith(b"250")
+            assert raw.command(b"NOOP").startswith(b"250")
 
 
 class TestHooks:
