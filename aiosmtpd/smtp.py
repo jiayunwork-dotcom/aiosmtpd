@@ -11,9 +11,11 @@ import logging
 import re
 import socket
 import ssl
+import time
 from base64 import b64decode, b64encode
 from email._header_value_parser import get_addr_spec, get_angle_addr
 from email.errors import HeaderParseError
+from ipaddress import IPv4Address, IPv6Address
 from typing import (
     Any,
     AnyStr,
@@ -155,6 +157,146 @@ class LoginPassword(NamedTuple):
         return str(self)
 
 
+class AuthLease:
+    """
+    Tracks one in-flight AUTH attempt against an :class:`AuthRateLimiter` slot.
+
+    Instances are created by :meth:`AuthRateLimiter.acquire`; there is no need
+    to instantiate this class directly.
+    """
+
+    def __init__(self, limiter: "AuthRateLimiter", key: str) -> None:
+        self._limiter = limiter
+        self._key = key
+        self._failure_at: Optional[float] = None
+        self._final_is_535: bool = False
+        self._finished: bool = False
+
+    @property
+    def finished(self) -> bool:
+        """``True`` once the attempt has ended, one way or another"""
+        return self._finished
+
+    def note_reply(self, response: bytes) -> None:
+        """
+        Record a reply that has just been handed to the transport layer while
+        this attempt was in flight.
+
+        Only the *final* reply of the attempt matters: if that reply is a
+        ``535``, the attempt counts as a failure and keeps holding its slot,
+        starting from the moment the ``535`` was handed to the transport.
+        Any other final reply releases the slot instead.
+
+        Calls made after :meth:`finish` are ignored: an attempt that has
+        already ended can no longer deduct quota.
+        """
+        if self._finished:
+            return
+        if response.startswith(b"535"):
+            self._failure_at = self._limiter._clock()
+            self._final_is_535 = True
+        else:
+            self._final_is_535 = False
+
+    def finish(self) -> None:
+        """
+        End the attempt.
+
+        If the final reply was a ``535``, the held slot converts into a
+        failure that expires ``window`` seconds after the reply was handed
+        to the transport; otherwise the slot is released immediately.
+
+        This method is idempotent; a finished lease is inert.
+        """
+        if self._finished:
+            return
+        self._finished = True
+        limiter = self._limiter
+        key = self._key
+        remaining = limiter._in_progress.get(key, 0) - 1
+        if remaining > 0:
+            limiter._in_progress[key] = remaining
+        else:
+            limiter._in_progress.pop(key, None)
+        if self._final_is_535 and self._failure_at is not None:
+            expiry = self._failure_at + limiter.window
+            limiter._failures.setdefault(key, []).append(expiry)
+
+
+@public
+class AuthRateLimiter:
+    """
+    A per-source rate limiter for SMTP AUTH attempts.
+
+    Each source (typically a client IP address, as a string) is allotted
+    ``max_attempts`` "slots". A slot is held by:
+
+    * an AUTH attempt that is currently being processed, and/or
+    * a failed AUTH attempt (final reply ``535``) whose ``window`` has not
+      yet elapsed; the window starts at the moment the ``535`` reply is
+      handed to the transport layer.
+
+    When all slots of a source are taken, further AUTH attempts from that
+    source must be rejected immediately. A slot held by a failure becomes
+    available again exactly ``window`` seconds after the failure reply was
+    sent. Attempts that succeed, end with any other final reply, or die
+    before a final reply could be sent (exception, timeout, disconnect)
+    release their slot immediately.
+
+    All methods of this class are synchronous; they must be called from the
+    thread that runs the event loop of the server using the limiter.
+    """
+
+    def __init__(
+        self,
+        max_attempts: int,
+        window: int,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_attempts = _require_positive_int(max_attempts, "max_attempts")
+        """Number of AUTH attempt slots allotted to each source"""
+        self.window = _require_positive_int(window, "window")
+        """How long, in seconds, a failed (535) attempt holds a slot"""
+        self._clock = clock
+        self._in_progress: Dict[str, int] = {}
+        self._failures: Dict[str, List[float]] = {}
+
+    def _prune_failures(self, key: str, now: float) -> int:
+        """
+        Discard expired failure records of *key* and return the number of
+        failures still holding a slot. A failure holds its slot until exactly
+        ``window`` seconds after it was recorded.
+        """
+        expiries = self._failures.get(key)
+        if expiries is None:
+            return 0
+        expiries[:] = [expiry for expiry in expiries if expiry > now]
+        if not expiries:
+            del self._failures[key]
+            return 0
+        return len(expiries)
+
+    def occupied(self, key: str) -> int:
+        """Returns the number of slots currently held by *key*"""
+        now = self._clock()
+        return self._in_progress.get(key, 0) + self._prune_failures(key, now)
+
+    def acquire(self, key: str) -> Optional[AuthLease]:
+        """
+        Try to take a slot for *key*.
+
+        :return: An :class:`AuthLease` if a slot was available, or ``None``
+            if all slots of *key* are currently taken.
+        """
+        now = self._clock()
+        held = self._in_progress.get(key, 0) + self._prune_failures(key, now)
+        if held >= self.max_attempts:
+            return None
+        self._in_progress[key] = self._in_progress.get(key, 0) + 1
+        return AuthLease(self, key)
+
+
 @public
 class Session:
     def __init__(self, loop: asyncio.AbstractEventLoop):
@@ -262,6 +404,16 @@ def login_always_fail(
     return False
 
 
+def _require_positive_int(value: object, name: str) -> int:
+    """
+    Runtime validation of constructor arguments that are declared ``int``:
+    callers do not always respect annotations.
+    """
+    if not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 def is_int(o: Any) -> bool:
     return isinstance(o, int)
 
@@ -342,6 +494,7 @@ class SMTP(asyncio.StreamReaderProtocol):
             command_call_limit: Union[int, Dict[str, int], None] = None,
             authenticator: Optional[AuthenticatorType] = None,
             proxy_protocol_timeout: Optional[Union[int, float]] = None,
+            auth_rate_limiter: Optional[AuthRateLimiter] = None,
             loop: Optional[asyncio.AbstractEventLoop] = None
     ):
         self.__ident__ = ident or __ident__
@@ -409,6 +562,13 @@ class SMTP(asyncio.StreamReaderProtocol):
             elif proxy_protocol_timeout < 3.0:
                 log.warning("proxy_protocol_timeout < 3.0")
         self._proxy_timeout = proxy_protocol_timeout
+
+        # NOTE: This attribute must NOT be named "auth_*": the AUTH mechanism
+        # discovery in __init__ treats every member starting with "auth_" as
+        # an authentication mechanism.
+        self._auth_rate_limiter = auth_rate_limiter
+        self._auth_lease: Optional[AuthLease] = None
+        self._rate_limit_key: Optional[str] = None
 
         self._authenticator: Optional[AuthenticatorType]
         self._auth_callback: Optional[AuthCallbackType]
@@ -553,6 +713,13 @@ class SMTP(asyncio.StreamReaderProtocol):
         else:
             super().connection_made(transport)
             self.transport = transport
+            if self._auth_rate_limiter is not None:
+                # Direct connection: the rate-limit source is the IP address
+                # of the socket peer (the port is irrelevant). The source is
+                # chosen here, once; EHLO, RSET, and STARTTLS must not change
+                # it (the STARTTLS re-entry above deliberately skips this).
+                self._rate_limit_key = self._rate_limit_source(
+                    self.session.peer)
             log.info('Peer: %r', self.session.peer)
             # Process the client's requests.
             self._handler_coroutine = self.loop.create_task(
@@ -593,6 +760,17 @@ class SMTP(asyncio.StreamReaderProtocol):
         self._timeout_handle = self.loop.call_later(
             duration or self._timeout_duration, self._timeout_cb
         )
+
+    @staticmethod
+    def _rate_limit_source(peer: PeerType) -> Optional[str]:
+        """
+        Determines the rate-limit source key of a direct connection: the IP
+        address of the socket peer, without the port. Returns None when the
+        peer has no IP address (e.g., a Unix socket).
+        """
+        if isinstance(peer, tuple) and peer:
+            return peer[0]
+        return None
 
     def _timeout_cb(self):
         assert self.session is not None
@@ -636,6 +814,11 @@ class SMTP(asyncio.StreamReaderProtocol):
             response = status
         assert isinstance(response, bytes)
         self._writer.write(response + b"\r\n")
+        if self._auth_lease is not None:
+            # The reply has just been handed to the transport layer; let the
+            # lease of the in-flight AUTH attempt record it. (Only the final
+            # reply of the attempt matters to the lease.)
+            self._auth_lease.note_reply(response)
         assert self.session is not None
         log.debug("%r << %r", self.session.peer, response)
         await self._writer.drain()
@@ -671,6 +854,14 @@ class SMTP(asyncio.StreamReaderProtocol):
                 assert self.transport is not None
                 self.transport.close()
                 return
+            proxy_data = self.session.proxy_data
+            if self._auth_rate_limiter is not None and proxy_data is not None:
+                # The PROXY handshake was accepted by the handler; if it
+                # carries a source IP address, that address (not the proxy's
+                # own IP) is the rate-limit source of this connection.
+                src_addr = proxy_data.src_addr
+                if isinstance(src_addr, (IPv4Address, IPv6Address)):
+                    self._rate_limit_key = str(src_addr)
             self._reset_timeout()
 
         await self.push('220 {} {}'.format(self.hostname, self.__ident__))
@@ -1021,54 +1212,75 @@ class SMTP(asyncio.StreamReaderProtocol):
             await self.push('504 5.5.4 Unrecognized authentication type')
             return
 
-        CODE_SUCCESS = "235 2.7.0 Authentication successful"
-        CODE_INVALID = "535 5.7.8 Authentication credentials invalid"
-        status = await self._call_handler_hook('AUTH', args)
-        if status is MISSING:
-            auth_method = self._auth_methods[mechanism]
-            log.debug(
-                "Using %s auth_ hook for %r",
-                "builtin" if auth_method.is_builtin else "handler",
-                mechanism
-            )
-            # Pass 'self' to method so external methods can leverage this
-            # class's helper methods such as push()
-            auth_result = await auth_method.method(self, args)
-            log.debug("auth_%s returned %r", mechanism, auth_result)
+        lease: Optional[AuthLease] = None
+        limiter = self._auth_rate_limiter
+        if limiter is not None and self._rate_limit_key is not None:
+            # All pre-checks above passed; a slot is required before the AUTH
+            # handler hook or any authentication mechanism may run.
+            lease = limiter.acquire(self._rate_limit_key)
+            if lease is None:
+                log.info(
+                    "%r AUTH from %s rejected: rate limit exhausted",
+                    self.session.peer, self._rate_limit_key,
+                )
+                await self.push("454 4.7.0 Too many authentication attempts")
+                return
+        self._auth_lease = lease
+        try:
+            CODE_SUCCESS = "235 2.7.0 Authentication successful"
+            CODE_INVALID = "535 5.7.8 Authentication credentials invalid"
+            status = await self._call_handler_hook('AUTH', args)
+            if status is MISSING:
+                auth_method = self._auth_methods[mechanism]
+                log.debug(
+                    "Using %s auth_ hook for %r",
+                    "builtin" if auth_method.is_builtin else "handler",
+                    mechanism
+                )
+                # Pass 'self' to method so external methods can leverage this
+                # class's helper methods such as push()
+                auth_result = await auth_method.method(self, args)
+                log.debug("auth_%s returned %r", mechanism, auth_result)
 
-            # New system using `authenticator` and AuthResult
-            if isinstance(auth_result, AuthResult):
-                if auth_result.success:
-                    self.session.authenticated = True
-                    _auth_data = auth_result.auth_data
-                    self.session.auth_data = _auth_data
-                    # Custom mechanisms might not implement the "login" attribute, and
-                    # that's okay.
-                    self.session.login_data = getattr(_auth_data, "login", None)
-                    status = auth_result.message or CODE_SUCCESS
-                else:
-                    if auth_result.handled:
-                        status = None
-                    elif auth_result.message:
-                        status = auth_result.message
+                # New system using `authenticator` and AuthResult
+                if isinstance(auth_result, AuthResult):
+                    if auth_result.success:
+                        self.session.authenticated = True
+                        _auth_data = auth_result.auth_data
+                        self.session.auth_data = _auth_data
+                        # Custom mechanisms might not implement the "login" attribute, and
+                        # that's okay.
+                        self.session.login_data = getattr(_auth_data, "login", None)
+                        status = auth_result.message or CODE_SUCCESS
                     else:
-                        status = CODE_INVALID
+                        if auth_result.handled:
+                            status = None
+                        elif auth_result.message:
+                            status = auth_result.message
+                        else:
+                            status = CODE_INVALID
 
-            # Old system using `auth_callback` and _TriState
-            elif auth_result is None:
-                # None means there's an error already handled by method and
-                # we don't need to do anything more
-                status = None
-            elif auth_result is MISSING or auth_result is False:
-                # MISSING means no error in AUTH process, but credentials
-                # is rejected / not valid
-                status = CODE_INVALID
-            else:
-                self.session.login_data = auth_result
-                status = CODE_SUCCESS
+                # Old system using `auth_callback` and _TriState
+                elif auth_result is None:
+                    # None means there's an error already handled by method and
+                    # we don't need to do anything more
+                    status = None
+                elif auth_result is MISSING or auth_result is False:
+                    # MISSING means no error in AUTH process, but credentials
+                    # is rejected / not valid
+                    status = CODE_INVALID
+                else:
+                    self.session.login_data = auth_result
+                    status = CODE_SUCCESS
 
-        if status is not None:  # pragma: no branch
-            await self.push(status)
+            if status is not None:  # pragma: no branch
+                await self.push(status)
+        finally:
+            if lease is not None:
+                # Ends the attempt: a final 535 reply converts the slot into
+                # a timed failure; anything else releases the slot at once.
+                lease.finish()
+            self._auth_lease = None
 
     async def challenge_auth(
         self,

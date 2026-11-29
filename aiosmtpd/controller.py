@@ -19,12 +19,12 @@ try:
     from socket import AF_UNIX
 except ImportError:  # pragma: on-not-win32
     AF_UNIX = None  # type: ignore[assignment,misc]
-from typing import Any, Awaitable, Dict, Literal, Optional, Union
+from typing import Any, Awaitable, Dict, Literal, Optional, Tuple, Union
 from warnings import warn
 
 from public import public
 
-from aiosmtpd.smtp import SMTP
+from aiosmtpd.smtp import AuthRateLimiter, SMTP
 
 DEFAULT_READY_TIMEOUT: float = 5.0
 
@@ -120,6 +120,7 @@ class BaseController(metaclass=ABCMeta):
         loop: Optional[asyncio.AbstractEventLoop] = None,
         *,
         ssl_context: Optional[ssl.SSLContext] = None,
+        auth_rate_limit: Optional[Tuple[int, int]] = None,
         # SMTP parameters
         server_hostname: Optional[str] = None,
         **SMTP_parameters,
@@ -130,6 +131,21 @@ class BaseController(metaclass=ABCMeta):
         else:
             self.loop = loop
         self.ssl_context = ssl_context
+        self._auth_rate_limit: Optional[Tuple[int, int]] = None
+        if auth_rate_limit is not None:
+            try:
+                max_attempts, window = auth_rate_limit
+                # Validate eagerly; the actual limiter is (re)created every
+                # time the controller starts listening.
+                AuthRateLimiter(max_attempts, window)
+            except (TypeError, ValueError) as err:
+                raise ValueError(
+                    "auth_rate_limit must be a (max_attempts, window) tuple "
+                    "of two positive integers; "
+                    f"got {auth_rate_limit!r}"
+                ) from err
+            self._auth_rate_limit = (max_attempts, window)
+        self._auth_limiter: Optional[AuthRateLimiter] = None
         self.SMTP_kwargs: Dict[str, Any] = {}
         if "server_kwargs" in SMTP_parameters:
             warn(
@@ -159,6 +175,15 @@ class BaseController(metaclass=ABCMeta):
             self.smtpd = self.factory()
             if self.smtpd is None:
                 raise RuntimeError("factory() returned None")
+            if self._auth_rate_limit is not None:
+                # One limiter per listening session: created lazily upon the
+                # first connection, then shared by all SMTP instances (i.e.,
+                # connections) of this session. _cleanup() discards it, so a
+                # restarted listener starts with a fresh, empty limiter.
+                if self._auth_limiter is None:
+                    self._auth_limiter = AuthRateLimiter(
+                        *self._auth_rate_limit)
+                self.smtpd._auth_rate_limiter = self._auth_limiter
             return self.smtpd
         except Exception as err:
             self._thread_exception = err
@@ -180,6 +205,7 @@ class BaseController(metaclass=ABCMeta):
         self.server_coro = None
         self.server = None
         self.smtpd = None
+        self._auth_limiter = None
 
     def cancel_tasks(self, stop_loop: bool = True):
         """

@@ -111,6 +111,9 @@ class SMTP_STATUS_CODES:
     S450_SERVICE_UNAVAIL = StatusCode(450, b"4.3.2 Service currently unavailable")
     S452_TOO_MANY_CONN = StatusCode(452, b"4.7.0 Too many connections")
     S454_TLS_NA = StatusCode(454, b"TLS not available")
+    S454_TOO_MANY_AUTH = StatusCode(
+        454, b"4.7.0 Too many authentication attempts"
+    )
 
     S500_BAD_SYNTAX = StatusCode(500, b"Error: bad syntax")
     S500_CMD_TOO_LONG = StatusCode(500, b"Command line too long")

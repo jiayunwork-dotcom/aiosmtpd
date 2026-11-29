@@ -10,6 +10,19 @@
 Added
 -----
 
+* Optional per-source-IP rate limiting of AUTH attempts on the TCP
+  controllers, enabled with the new ``auth_rate_limit=(N, W)`` argument of
+  :class:`aiosmtpd.controller.BaseController`.  Each source IP gets ``N``
+  slots, shared by all connections of one listening session; an in-flight
+  AUTH attempt and each failed (``535``) attempt -- for ``W`` seconds after
+  the failure reply was sent -- hold a slot.  Attempts beyond the quota are
+  refused immediately with ``454`` before any AUTH handler or mechanism
+  runs.  The source is the socket peer IP, or the source address of an
+  accepted PROXY protocol handshake; it does not change on EHLO, RSET, or
+  STARTTLS, and restarting the listener resets the quota.  When running
+  :class:`aiosmtpd.smtp.SMTP` directly, the same behavior is available by
+  passing a shared :class:`aiosmtpd.smtp.AuthRateLimiter` via the new
+  ``auth_rate_limiter`` parameter.
 * Optional CHUNKING/BINARYMIME support (RFC 3030/3031), enabled with the new
   ``enable_CHUNKING`` argument of :class:`aiosmtpd.smtp.SMTP` (off by
   default).  ``BDAT`` chunks are length-framed, so message bodies keep their

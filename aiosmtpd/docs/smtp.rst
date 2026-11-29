@@ -158,12 +158,42 @@ aiosmtpd.smtp
 
    For more information, please refer to the :ref:`auth` page.
 
+.. class:: AuthRateLimiter(max_attempts, window, *, clock=time.monotonic)
+
+   A per-source rate limiter for SMTP AUTH attempts.
+   Each source (typically a client IP address, as a string) is allotted
+   ``max_attempts`` slots; a slot is held by an in-flight AUTH attempt and by
+   each failed (``535``) attempt for ``window`` seconds after the failure
+   reply was handed to the transport layer.
+
+   Both arguments must be positive integers, otherwise ``ValueError`` is
+   raised. The ``clock`` argument is a zero-argument callable returning a
+   monotonic timestamp in seconds; it exists for testing purposes.
+
+   Usually you do not instantiate this class yourself; the TCP controllers
+   create and share one limiter per listening session when their
+   :paramref:`~aiosmtpd.controller.BaseController.auth_rate_limit` parameter
+   is set. See :ref:`auth_rate_limit` for details.
+
+   .. py:method:: acquire(key)
+
+      Try to take a slot for ``key``.
+      Returns an ``AuthLease`` if a slot was available,
+      or ``None`` if all slots of ``key`` are currently taken.
+
+   .. py:method:: occupied(key) -> int
+
+      Returns the number of slots currently held by ``key``.
+
+   .. versionadded:: 1.4.7
+
 .. class:: SMTP(handler, *, data_size_limit=33554432, enable_SMTPUTF8=False, \
    decode_data=False, enable_CHUNKING=False, hostname=None, ident=None, \
    tls_context=None, require_starttls=False, timeout=300, auth_required=False, \
    auth_require_tls=True, auth_exclude_mechanism=None, auth_callback=None, \
    authenticator=None, command_call_limit=None, \
    proxy_protocol_timeout=None, \
+   auth_rate_limiter=None, \
    loop=None)
 
    |
@@ -392,6 +422,22 @@ aiosmtpd.smtp
          This is in accordance to the PROXY Protocol standard.
 
       .. versionadded:: 1.4
+
+   .. py:attribute:: auth_rate_limiter
+      :type: Optional[AuthRateLimiter]
+      :value: None
+
+      If given (not ``None``), AUTH attempts from a single source IP address
+      are rate-limited through the given :class:`AuthRateLimiter` instance.
+      To make all connections of a server share one quota, the *same*
+      limiter instance must be given to every ``SMTP`` instance; the TCP
+      controllers do this automatically when their
+      :paramref:`~aiosmtpd.controller.BaseController.auth_rate_limit`
+      parameter is set.
+
+      See :ref:`auth_rate_limit` for a more in-depth explanation.
+
+      .. versionadded:: 1.4.7
 
    .. py:attribute:: loop
       :noindex:

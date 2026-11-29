@@ -406,6 +406,7 @@ Controller API
     loop=None, \
     *, \
     ssl_context=None, \
+    auth_rate_limit=None, \
     server_hostname=None, \
     server_kwargs=None, \
     **SMTP_parameters, \
@@ -421,6 +422,14 @@ Controller API
     :param ssl_context: SSL Context to wrap the socket in.
         Will be passed-through to  :meth:`~asyncio.loop.create_server` method
     :type ssl_context: ssl.SSLContext
+    :param auth_rate_limit: Optional ``(N, W)`` tuple of two positive integers,
+        enabling per-source-IP rate limiting of AUTH attempts:
+        each source IP gets ``N`` slots, and a failed (``535``) attempt holds
+        its slot for ``W`` seconds. All connections of one listening session
+        share the quota; restarting the listener resets it.
+        See :ref:`auth_rate_limit` for details.
+        Only meaningful for the TCP (INET) controllers.
+    :type auth_rate_limit: Optional[Tuple[int, int]]
     :param server_hostname: Server's hostname,
         will be passed-through as ``hostname`` parameter of :class:`~aiosmtpd.smtp.SMTP`
     :type server_hostname: Optional[str]
