@@ -29,6 +29,12 @@ from aiosmtpd.smtp import SMTP as SMTPServer
 from aiosmtpd.smtp import Envelope as SMTPEnvelope
 from aiosmtpd.smtp import PeerType
 from aiosmtpd.smtp import Session as SMTPSession
+from aiosmtpd.smtp import (
+    _SMTP_BYTES_ATTR,
+    _SMTP_CODE_ATTR,
+    _SMTP_EVENT_ATTR,
+    _redaction_extra,
+)
 
 T = TypeVar("T")
 
@@ -43,6 +49,28 @@ def _format_peer(peer: PeerType) -> str:
     # This is a separate function mostly so the test suite can craft a
     # reproducible output.
     return "X-Peer: {!r}".format(peer)
+
+
+def _log_relay_result(server: SMTPServer, num_bytes: int, code: int) -> None:
+    """
+    Emit the redaction-safe ``relay_result`` record on mail.debug.
+
+    Only emitted when the server runs with ``redact_mail_trace=True`` (which
+    also means the per-connection redaction window is open while the handler
+    runs).  The byte count is the number of body octets actually relayed and
+    the code is the numeric reply actually returned by the next hop for the
+    complete message.  No reply text, addresses, or content are included.
+    """
+    if not getattr(server, "redact_mail_trace", False):
+        return
+    log.debug(
+        "relay handled",
+        extra=_redaction_extra(**{
+            _SMTP_EVENT_ATTR: "relay_result",
+            _SMTP_BYTES_ATTR: int(num_bytes),
+            _SMTP_CODE_ATTR: int(code),
+        }),
+    )
 
 
 def message_from_bytes(s, *args, **kws):
@@ -125,7 +153,7 @@ class Proxy:
         if envelope.smtp_chunking:
             # Chunked message: relay the identical byte sequence with BDAT and
             # do not touch the body (no X-Peer, no dot-stuffing, no EOL fixup).
-            return self._deliver_chunked(envelope)
+            return self._deliver_chunked(server, envelope)
         if isinstance(envelope.content, str):
             content = envelope.original_content
         else:
@@ -145,12 +173,43 @@ class Proxy:
         data = EMPTYBYTES.join(lines)
         assert envelope.mail_from is not None
         assert all(r is not None for r in envelope.rcpt_tos)
-        refused = self._deliver(envelope.mail_from, envelope.rcpt_tos, data)
+        refused = self._deliver(
+            server, envelope.mail_from, envelope.rcpt_tos, data
+        )
         # TBD: what to do with refused addresses?
-        log.info("we got some refusals: %s", refused)
+        if getattr(server, "redact_mail_trace", False):
+            # The refusals mapping embeds addresses and upstream reply text;
+            # neither belongs in a redacted log.  Only the structured record
+            # (bytes + numeric code) is emitted.
+            code = self._final_relay_code(refused)
+            if code is not None:
+                _log_relay_result(server, len(data), code)
+        else:
+            log.info("we got some refusals: %s", refused)
         return "250 OK"
 
-    def _deliver_chunked(self, envelope: SMTPEnvelope) -> str:
+    @staticmethod
+    def _final_relay_code(refused: Any) -> Optional[int]:
+        """
+        Extract the numeric next-hop reply code for the whole body, if one is
+        available.  ``sendmail`` only reports per-recipient failures for the
+        final (DATA) phase, so any code here is the reply to the complete
+        message; an empty mapping means the next hop accepted (250).
+        """
+        if not refused:
+            return 250
+        for value in refused.values():
+            try:
+                code = value[0]
+            except (TypeError, IndexError, KeyError):
+                continue
+            if isinstance(code, int):
+                return code
+        return None
+
+    def _deliver_chunked(
+        self, server: SMTPServer, envelope: SMTPEnvelope
+    ) -> str:
         """
         Relay a CHUNKING/BINARYMIME message to the next hop using BDAT,
         preserving the exact bytes received.  The next hop must advertise both
@@ -167,6 +226,7 @@ class Proxy:
         assert all(r is not None for r in envelope.rcpt_tos)
         mail_from = envelope.mail_from
         rcpt_tos = list(envelope.rcpt_tos)
+        redact = bool(getattr(server, "redact_mail_trace", False))
         try:
             with smtplib.SMTP(self._hostname, self._port) as client:
                 code, esmtp_msg = client.ehlo()
@@ -193,23 +253,39 @@ class Proxy:
                 client.putcmd("BDAT", str(len(content)) + " LAST")
                 client.send(content)
                 code, msg = client.getreply()
+                # This is the next hop's final reply to the whole body.
+                if redact:
+                    _log_relay_result(server, len(content), code)
                 if code != 250:
                     # Propagate the next hop's failure code verbatim.
                     return f"{code} {msg.decode('ascii', 'replace')}"
                 return "250 OK"
         except (OSError, smtplib.SMTPException) as error:
-            log.exception("got %s during chunked relay", error.__class__)
+            if redact:
+                # The exception text can contain upstream reply bytes; record
+                # the class name only and let the structured record carry the
+                # numeric code when one is available.
+                log.debug(
+                    "relay failure: %s",
+                    error.__class__.__name__,
+                    extra=_redaction_extra(),
+                )
+            else:
+                log.exception("got %s during chunked relay", error.__class__)
             errcode = getattr(error, "smtp_code", None)
             if isinstance(errcode, int):
                 errmsg = getattr(error, "smtp_error", b"")
                 if isinstance(errmsg, bytes):
                     errmsg = errmsg.decode("ascii", "replace")
+                if redact:
+                    _log_relay_result(server, len(content), errcode)
                 return f"{errcode} {errmsg}"
             # Network interruption / broken connection: transient failure.
             return "451 Relay failure: network error"
 
     def _deliver(
         self,
+        server: SMTPServer,
         mail_from: str,
         rcpt_tos: List[str],
         data: Union[str, bytes]
@@ -223,10 +299,26 @@ class Proxy:
             finally:
                 s.quit()
         except smtplib.SMTPRecipientsRefused as e:
-            log.info("got SMTPRecipientsRefused")
+            if getattr(server, "redact_mail_trace", False):
+                # The exception embeds recipient addresses and reply text.
+                log.info(
+                    "SMTPRecipientsRefused during relay",
+                    extra=_redaction_extra(),
+                )
+            else:
+                log.info("got SMTPRecipientsRefused")
             refused = e.recipients
         except (OSError, smtplib.SMTPException) as e:
-            log.exception("got %s", e.__class__)
+            if getattr(server, "redact_mail_trace", False):
+                # Class name only; the message/traceback may contain upstream
+                # reply text or command parameters.
+                log.info(
+                    "relay failure: %s",
+                    e.__class__.__name__,
+                    extra=_redaction_extra(),
+                )
+            else:
+                log.exception("got %s", e.__class__)
             # All recipients were refused.  If the exception had an associated
             # error code, use it.  Otherwise, fake it with a non-triggering
             # exception code.

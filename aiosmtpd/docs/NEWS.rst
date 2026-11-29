@@ -24,6 +24,20 @@ Added
   otherwise the message is refused with ``554`` and no body is sent.  Final
   chunk failures are relayed with the same status code, network interruptions
   become ``451``, and there is no fallback to ``DATA`` and no retry.
+* New ``redact_mail_trace`` argument for :class:`aiosmtpd.smtp.SMTP` (and, by
+  keyword forwarding, the controllers).  When enabled, the ``mail.log`` and
+  ``mail.debug`` records emitted during a message transaction keep only
+  diagnostic-safe information (command verbs, byte counts, numeric reply
+  codes); command parameters, message headers and bodies, and handler/
+  next-hop reply text -- including in logging arguments, exceptions and
+  tracebacks -- are scrubbed by a filter before any log handler sees them.
+  Each connection is isolated.  A delivered message emits a structured
+  ``message_result`` record (``smtp_event``, ``smtp_bytes``, ``smtp_code``) on
+  ``mail.log``; a :class:`aiosmtpd.handlers.Proxy` relay additionally emits a
+  ``relay_result`` record on ``mail.debug`` with the bytes actually relayed
+  and the next hop's actual reply code.  Half-received or ``RSET``-cleared
+  messages are never reported as delivered.  Defaults to ``False``, which
+  preserves the previous logging behavior.
 
 Fixed/Improved
 --------------

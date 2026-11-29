@@ -5,6 +5,7 @@ import asyncio
 import asyncio.sslproto as sslproto
 import binascii
 import collections
+import contextvars
 import enum
 import inspect
 import logging
@@ -81,6 +82,86 @@ __all__ = [
 ]  # Will be added to by @public
 __ident__ = 'Python SMTP {}'.format(__version__)
 log = logging.getLogger('mail.log')
+
+
+# region #### Mail trace redaction ####################################################
+
+# Per-connection (per asyncio task) flag: True while a MAIL transaction is open
+# on *this* connection and redaction was requested at construction time.  The
+# logging filter below consults it, so every logger -- including loggers used by
+# handler code (e.g. mail.debug in handlers.Proxy) -- is scrubbed within the
+# window without each call site having to know about the setting.
+_redact_mail_trace: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "aiosmtpd_redact_mail_trace", default=False
+)
+
+# Attribute stamped onto LogRecords that are themselves the safe, structured
+# diagnostic (command/bytes/code only).  The filter lets such records pass but
+# still strips their format args and exception info as defense in depth.
+_SAFE_RECORD_ATTR = "smtp_redaction_safe"
+
+# Attribute stamped onto the two structured delivery-outcome records.
+_SMTP_EVENT_ATTR = "smtp_event"
+_SMTP_BYTES_ATTR = "smtp_bytes"
+_SMTP_CODE_ATTR = "smtp_code"
+
+_REDACTED_MESSAGE = "mail trace redacted: record suppressed"
+
+
+class _MailTraceRedactionFilter(logging.Filter):
+    """
+    Scrub every mail.log / mail.debug record emitted while the current
+    connection's MAIL transaction is open and redaction is enabled.
+
+    The rule is enforced *before* the record reaches any handler, so neither
+    format arguments, ``exc_info``/``__notes__`` nor the formatted message can
+    carry command parameters, message content, or upstream reply text.
+    Records explicitly marked safe (command name / byte count / numeric code
+    only) keep their static message; everything else is replaced wholesale.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:  # noqa: A003
+        if not _redact_mail_trace.get():
+            return True
+        # Never let delayed formatting or exception text reintroduce content.
+        record.args = ()
+        record.exc_info = None
+        record.exc_text = None
+        # Exception notes (PEP 678) can carry arbitrary strings as well.
+        record.__dict__.pop("__notes__", None)
+        if getattr(record, _SAFE_RECORD_ATTR, False):
+            return True
+        record.msg = _REDACTED_MESSAGE
+        return True
+
+
+# One filter instance attached to both loggers is enough: the context var
+# resolves per task, and logging.Filter.filter() on a logger runs before the
+# record is dispatched to any handler (including pytest's caplog handler).
+_mail_trace_filter = _MailTraceRedactionFilter()
+log.addFilter(_mail_trace_filter)
+logging.getLogger('mail.debug').addFilter(_mail_trace_filter)
+
+
+def _redaction_extra(**fields: Any) -> Dict[str, Any]:
+    """Build the ``extra=`` mapping for a redaction-safe LogRecord."""
+    extra: Dict[str, Any] = {_SAFE_RECORD_ATTR: True}
+    extra.update(fields)
+    return extra
+
+
+def _parse_reply_code(status: AnyStr) -> Optional[int]:
+    """Extract the three-digit numeric SMTP reply code from a reply string."""
+    if isinstance(status, bytes):
+        text = status.decode("ascii", "replace")
+    else:
+        text = status
+    head = text[:3]
+    if head.isdigit():
+        return int(head)
+    return None
+
+# endregion
 
 
 BOGUS_LIMIT = 5
@@ -342,6 +423,7 @@ class SMTP(asyncio.StreamReaderProtocol):
             command_call_limit: Union[int, Dict[str, int], None] = None,
             authenticator: Optional[AuthenticatorType] = None,
             proxy_protocol_timeout: Optional[Union[int, float]] = None,
+            redact_mail_trace: bool = False,
             loop: Optional[asyncio.AbstractEventLoop] = None
     ):
         self.__ident__ = ident or __ident__
@@ -372,6 +454,16 @@ class SMTP(asyncio.StreamReaderProtocol):
         self._bdat_aborted: bool = False
         self._bdat_chunks: List[bytes] = []
         self._bdat_num_bytes: int = 0
+        # Mail-trace redaction.  The flag is a per-instance setting; the
+        # context var below is the per-connection switch flipped while a MAIL
+        # transaction is open.  Raw byte count of the message currently being
+        # handed to the handler, kept so the outcome record can report it even
+        # if the handler raises.
+        self.redact_mail_trace = bool(redact_mail_trace)
+        self._mail_trace_open: bool = False
+        self._mail_trace_num_bytes: int = 0
+        self._mail_trace_reset_token: Optional[
+            contextvars.Token] = None
         self.command_size_limits.clear()
         if hostname:
             self.hostname = hostname
@@ -618,6 +710,10 @@ class SMTP(asyncio.StreamReaderProtocol):
 
     def _set_rset_state(self):
         """Reset all state variables except the greeting."""
+        # RSET (and HELO/EHLO, which reset the transaction) ends any open
+        # redaction window: a half-received message cleared this way must not
+        # be reported as a delivered one.
+        self._close_mail_trace()
         self._reset_bdat_state()
         self._set_post_data_state()
 
@@ -628,6 +724,67 @@ class SMTP(asyncio.StreamReaderProtocol):
         self._bdat_chunks *= 0
         self._bdat_num_bytes = 0
 
+    # region #### Mail trace redaction #######################################
+
+    def _open_mail_trace(self) -> None:
+        """
+        Enter the redaction window for this connection, starting when the MAIL
+        command is received.  No-op when redaction is disabled or the window is
+        already open, so repeated MAIL attempts do not nest context tokens.
+        """
+        if not self.redact_mail_trace or self._mail_trace_open:
+            return
+        self._mail_trace_open = True
+        self._mail_trace_num_bytes = 0
+        self._mail_trace_reset_token = _redact_mail_trace.set(True)
+
+    def _close_mail_trace(self) -> None:
+        """Leave the redaction window; safe to call when it is not open."""
+        if not self._mail_trace_open:
+            return
+        self._mail_trace_open = False
+        self._mail_trace_num_bytes = 0
+        token = self._mail_trace_reset_token
+        self._mail_trace_reset_token = None
+        if token is not None:
+            _redact_mail_trace.reset(token)
+
+    def _trace_log(
+        self,
+        level: int,
+        msg: str,
+        **fields: Any,
+    ) -> None:
+        """
+        Emit a redaction-safe record.  *msg* must be a static, parameter-free
+        string (command names / byte counts / numeric codes only); any dynamic
+        value travels as a structured *field*, never as a format argument.
+        When redaction is disabled the call is skipped, because the equivalent
+        non-redacted log line is emitted by the normal call site instead.
+        """
+        if not (self.redact_mail_trace and log.isEnabledFor(level)):
+            return
+        log.log(level, msg, extra=_redaction_extra(**fields))
+
+    def _log_message_result(self, num_bytes: int, code: int) -> None:
+        """
+        Record the outcome of handing one complete message to the handler and
+        sending the final reply.  Only emitted with redaction enabled; the
+        numbers always describe this specific delivery on this connection.
+        """
+        if not self.redact_mail_trace:
+            return
+        log.info(
+            "message handled",
+            extra=_redaction_extra(**{
+                _SMTP_EVENT_ATTR: "message_result",
+                _SMTP_BYTES_ATTR: int(num_bytes),
+                _SMTP_CODE_ATTR: int(code),
+            }),
+        )
+
+    # endregion
+
     async def push(self, status: AnyStr):
         if isinstance(status, str):
             response = bytes(
@@ -637,7 +794,17 @@ class SMTP(asyncio.StreamReaderProtocol):
         assert isinstance(response, bytes)
         self._writer.write(response + b"\r\n")
         assert self.session is not None
-        log.debug("%r << %r", self.session.peer, response)
+        if self.redact_mail_trace and self._mail_trace_open:
+            # Only the numeric code is safe: a handler- or error-generated
+            # reply can embed addresses, upstream text, or exception messages.
+            code = _parse_reply_code(response)
+            self._trace_log(
+                logging.DEBUG,
+                "server reply sent",
+                **{_SMTP_CODE_ATTR: code},
+            )
+        else:
+            log.debug("%r << %r", self.session.peer, response)
         await self._writer.drain()
 
     async def handle_exception(self, error: Exception) -> str:
@@ -646,7 +813,19 @@ class SMTP(asyncio.StreamReaderProtocol):
             return status
         else:
             assert self.session is not None
-            log.exception('%r SMTP session exception', self.session.peer)
+            if self.redact_mail_trace and self._mail_trace_open:
+                # Keep the exception type (diagnostic) but never its text,
+                # which could echo command parameters or message content.
+                self._trace_log(
+                    logging.ERROR,
+                    "SMTP session exception: "
+                    + error.__class__.__name__,
+                )
+                # NB: the redaction window is intentionally left open until the
+                # final reply has been pushed by _handle_client()'s exception
+                # handler, because that reply embeds this exception's text.
+            else:
+                log.exception('%r SMTP session exception', self.session.peer)
             status = '500 Error: ({}) {}'.format(
                 error.__class__.__name__, str(error))
             return status
@@ -703,10 +882,34 @@ class SMTP(asyncio.StreamReaderProtocol):
                     # send error response and read the next command line.
                     await self.push('500 Command line too long')
                     continue
-                sanitized_log(log.debug, '_handle_client readline: %r', line)
+                if self.redact_mail_trace:
+                    # Open the redaction window before anything about this MAIL
+                    # command -- including its address parameter -- is logged.
+                    if line.rstrip(b'\r\n').partition(b" ")[0].upper() == b"MAIL":
+                        self._open_mail_trace()
+                    self._trace_log(
+                        logging.DEBUG,
+                        "_handle_client readline",
+                        **{_SMTP_BYTES_ATTR: len(line)},
+                    )
+                else:
+                    sanitized_log(log.debug, '_handle_client readline: %r', line)
                 # XXX this rstrip may not completely preserve old behavior.
                 line = line.rstrip(b'\r\n')
-                sanitized_log(log.info, '%r >> %r', self.session.peer, line)
+                if self.redact_mail_trace and self._mail_trace_open:
+                    # The command verb is a fixed ASCII token from a closed
+                    # vocabulary; the argument (addresses, parameters) is not.
+                    verb = line.partition(b" ")[0].upper().decode(
+                        "ascii", "replace")
+                    self._trace_log(
+                        logging.INFO,
+                        "command received",
+                        **{_SMTP_BYTES_ATTR: len(line)},
+                    )
+                    self._trace_log(
+                        logging.INFO, "command verb: " + verb)
+                else:
+                    sanitized_log(log.info, '%r >> %r', self.session.peer, line)
                 if not line:
                     await self.push('500 Error: bad syntax')
                     continue
@@ -808,13 +1011,25 @@ class SMTP(asyncio.StreamReaderProtocol):
                 # The connection got reset during the DATA command.
                 # XXX If handler method raises ConnectionResetError, we should
                 # verify that it was actually self._reader that was reset.
-                log.info('%r Connection lost during _handle_client()',
-                         self.session.peer)
+                if self.redact_mail_trace and self._mail_trace_open:
+                    self._trace_log(
+                        logging.INFO,
+                        "Connection lost during _handle_client()",
+                    )
+                else:
+                    log.info('%r Connection lost during _handle_client()',
+                             self.session.peer)
                 self._writer.close()
                 raise
             except ConnectionResetError:
-                log.info('%r Connection lost during _handle_client()',
-                         self.session.peer)
+                if self.redact_mail_trace and self._mail_trace_open:
+                    self._trace_log(
+                        logging.INFO,
+                        "Connection lost during _handle_client()",
+                    )
+                else:
+                    log.info('%r Connection lost during _handle_client()',
+                             self.session.peer)
                 self._writer.close()
                 raise
             except Exception as error:
@@ -823,8 +1038,18 @@ class SMTP(asyncio.StreamReaderProtocol):
                     status = await self.handle_exception(error)
                 except Exception as inner_error:
                     try:
-                        log.exception('%r Exception in handle_exception()',
-                                      self.session.peer)
+                        if self.redact_mail_trace and self._mail_trace_open:
+                            # Exception class only; the message/traceback must
+                            # never reach the logs inside a redaction window.
+                            self._trace_log(
+                                logging.ERROR,
+                                "Exception in handle_exception(): "
+                                + inner_error.__class__.__name__,
+                            )
+                        else:
+                            log.exception(
+                                '%r Exception in handle_exception()',
+                                self.session.peer)
                         status = '500 Error: ({}) {}'.format(
                             inner_error.__class__.__name__, str(inner_error))
                     except Exception:
@@ -836,11 +1061,28 @@ class SMTP(asyncio.StreamReaderProtocol):
                         # still complains, so silence that error.
                         self.transport.close()  # pytype: disable=attribute-error
                         self.connection_lost(error)
+                        self._close_mail_trace()
                     else:
                         # The value of status is being set with ex-except and it
                         # shouldn't be None, but pytype isn't able to infer that
                         # so ignore the error related to wrong argument types.
                         await self.push(status)  # pytype: disable=wrong-arg-types
+                        # If a message had been handed to the handler before it
+                        # failed, record the outcome against the numeric code we
+                        # actually just sent (a custom handle_exception may use
+                        # something other than 500).
+                        if (
+                            self.redact_mail_trace
+                            and self._mail_trace_num_bytes > 0
+                        ):
+                            actual_code = _parse_reply_code(status)
+                            if actual_code is not None:
+                                self._log_message_result(
+                                    self._mail_trace_num_bytes, actual_code
+                                )
+                        # The final reply (which may embed exception text) has
+                        # now been sent; end the redaction window.
+                        self._close_mail_trace()
 
     async def check_helo_needed(self, helo: str = "HELO") -> bool:
         """
@@ -1394,7 +1636,11 @@ class SMTP(asyncio.StreamReaderProtocol):
             self.envelope.mail_from = address
             self.envelope.mail_options.extend(mail_options)
             status = '250 OK'
-        log.info('%r sender: %s', self.session.peer, address)
+        if self.redact_mail_trace:
+            # The address is command-parameter data; keep the command name only.
+            self._trace_log(logging.INFO, "MAIL command accepted")
+        else:
+            log.info('%r sender: %s', self.session.peer, address)
         await self.push(status)
 
     @syntax('RCPT TO: <address>', extended=' [SP <mail-parameters>]')
@@ -1447,7 +1693,12 @@ class SMTP(asyncio.StreamReaderProtocol):
             self.envelope.rcpt_tos.append(address)
             self.envelope.rcpt_options.extend(rcpt_options)
             status = '250 OK'
-        log.info('%r recip: %s', self.session.peer, address)
+        if self.redact_mail_trace:
+            # Do not log the recipient address; the command verb was already
+            # recorded when the command line arrived.
+            self._trace_log(logging.INFO, "RCPT command accepted")
+        else:
+            log.info('%r recip: %s', self.session.peer, address)
         await self.push(status)
 
     @syntax('RSET')
@@ -1495,11 +1746,24 @@ class SMTP(asyncio.StreamReaderProtocol):
             try:
                 # https://datatracker.ietf.org/doc/html/rfc5321#section-2.3.8
                 line: bytes = await self._reader.readuntil(b'\r\n')
-                log.debug('DATA readline: %s', line)
+                if self.redact_mail_trace:
+                    # Bytes only; never the raw line, which is message content.
+                    self._trace_log(
+                        logging.DEBUG, "DATA readline",
+                        **{_SMTP_BYTES_ATTR: len(line)})
+                else:
+                    log.debug('DATA readline: %s', line)
                 assert line.endswith(b'\r\n')
             except asyncio.CancelledError:
-                # The connection got reset during the DATA command.
-                log.info('Connection lost during DATA')
+                # The connection got reset mid-DATA: only part of the message
+                # (or none) arrived, so nothing is delivered and no outcome
+                # record is emitted.
+                if self.redact_mail_trace:
+                    self._trace_log(
+                        logging.INFO, 'Connection lost during DATA')
+                else:
+                    log.info('Connection lost during DATA')
+                self._close_mail_trace()
                 self._writer.close()
                 raise
             except asyncio.LimitOverrunError as e:
@@ -1544,6 +1808,8 @@ class SMTP(asyncio.StreamReaderProtocol):
                 await self.push("500 Line too long (see RFC5321 4.5.3.1.6)")
             elif state == _DataState.TOO_MUCH:  # pragma: nobranch
                 await self.push('552 Error: Too much mail data')
+            # The message was rejected without ever reaching the handler.
+            self._close_mail_trace()
             self._set_post_data_state()
             return
 
@@ -1571,15 +1837,31 @@ class SMTP(asyncio.StreamReaderProtocol):
                     # the server explicitly does not want to accept non-ascii,
                     # but the client ignores that and sends non-ascii anyway.
                     await self.push('500 Error: strict ASCII mode')
+                    self._close_mail_trace()
                     return
         else:
             content = original_content
         self.envelope.content = content
         self.envelope.original_content = original_content
 
-        status = await self._invoke_data_hook()
+        # The raw bytes actually handed to the handler for this delivery.
+        self._mail_trace_num_bytes = len(original_content)
+        try:
+            status = await self._invoke_data_hook()
+        except Exception:
+            # The main loop's handle_exception() path sends the final reply
+            # (and safely logs) while the window stays open; it records the
+            # message_result against the numeric code actually sent.
+            raise
+        final_status = '250 OK' if status is MISSING else status
+        await self.push(final_status)
+        if self.redact_mail_trace:
+            code = _parse_reply_code(final_status)
+            if code is not None:
+                self._log_message_result(
+                    self._mail_trace_num_bytes, code)
+        self._close_mail_trace()
         self._set_post_data_state()
-        await self.push('250 OK' if status is MISSING else status)
 
     async def _invoke_data_hook(self) -> Any:
         """
@@ -1670,8 +1952,10 @@ class SMTP(asyncio.StreamReaderProtocol):
             return
         eof = await self._read_bdat_into(chunk_size, self._bdat_chunks)
         if eof:
-            # Peer went away mid-chunk: nothing is delivered.
+            # Peer went away mid-chunk: nothing is delivered and no outcome
+            # record may be emitted.
             self._reset_bdat_state()
+            self._close_mail_trace()
             assert self.transport is not None
             self.transport.close()
             return
@@ -1687,12 +1971,28 @@ class SMTP(asyncio.StreamReaderProtocol):
         self.envelope.content = original_content
         self.envelope.original_content = original_content
         self.envelope.smtp_chunking = True
+        # Remember the exact byte count so the outcome record is accurate even
+        # if the handler raises.
+        self._mail_trace_num_bytes = len(original_content)
         try:
             status = await self._invoke_data_hook()
-        finally:
-            # A handler failure must not leak this message into the next one.
+        except Exception:
+            # The main loop's handle_exception() path sends the final reply
+            # (e.g. "500 Error: ...") and safely logs the failure while the
+            # window stays open; it records message_result against the numeric
+            # code actually sent.  A handler failure must not leak this message
+            # into the next one.
             self._set_post_data_state()
-        await self.push('250 OK' if status is MISSING else status)
+            raise
+        final_status = '250 OK' if status is MISSING else status
+        self._set_post_data_state()
+        await self.push(final_status)
+        if self.redact_mail_trace:
+            code = _parse_reply_code(final_status)
+            if code is not None:
+                self._log_message_result(
+                    self._mail_trace_num_bytes, code)
+        self._close_mail_trace()
 
     async def _bdat_syntax_error_and_close(self) -> None:
         # A malformed BDAT length is fatal: we cannot know where the body
@@ -1718,7 +2018,12 @@ class SMTP(asyncio.StreamReaderProtocol):
                 part = await self._reader.read(
                     min(BDAT_READ_SEGMENT, remaining))
             except asyncio.CancelledError:
-                log.info('Connection lost during BDAT')
+                if self.redact_mail_trace:
+                    self._trace_log(
+                        logging.INFO, 'Connection lost during BDAT')
+                else:
+                    log.info('Connection lost during BDAT')
+                self._close_mail_trace()
                 self._writer.close()
                 raise
             if not part:
@@ -1736,7 +2041,12 @@ class SMTP(asyncio.StreamReaderProtocol):
                 part = await self._reader.read(
                     min(BDAT_READ_SEGMENT, remaining))
             except asyncio.CancelledError:
-                log.info('Connection lost during BDAT drain')
+                if self.redact_mail_trace:
+                    self._trace_log(
+                        logging.INFO, 'Connection lost during BDAT drain')
+                else:
+                    log.info('Connection lost during BDAT drain')
+                self._close_mail_trace()
                 self._writer.close()
                 raise
             if not part:

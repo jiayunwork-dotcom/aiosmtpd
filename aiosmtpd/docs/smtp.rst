@@ -163,7 +163,7 @@ aiosmtpd.smtp
    tls_context=None, require_starttls=False, timeout=300, auth_required=False, \
    auth_require_tls=True, auth_exclude_mechanism=None, auth_callback=None, \
    authenticator=None, command_call_limit=None, \
-   proxy_protocol_timeout=None, \
+   proxy_protocol_timeout=None, redact_mail_trace=False, \
    loop=None)
 
    |
@@ -392,6 +392,51 @@ aiosmtpd.smtp
          This is in accordance to the PROXY Protocol standard.
 
       .. versionadded:: 1.4
+
+   .. py:attribute:: redact_mail_trace
+      :type: bool
+      :value: False
+
+      When ``True``, the library logs emitted on the ``mail.log`` and
+      ``mail.debug`` loggers are scrubbed for as long as a message transaction
+      is open on a connection -- that is, from receipt of the ``MAIL`` command
+      until the message is delivered, fails, is cleared by ``RSET``/``HELO``/
+      ``EHLO``, or the connection drops.  Each connection is scrubbed
+      independently, so interleaved transactions never share state.
+
+      Within that window only diagnostic-safe information is logged:
+
+      * the recognised SMTP command verb,
+      * byte counts,
+      * numeric SMTP reply codes.
+
+      Command parameters (including sender and recipient addresses), message
+      headers and bodies, and handler/next-hop reply text are never logged,
+      even when split across fragments, encoded, escaped, or carried in a
+      logging format argument, an exception object, or a traceback.  The rule
+      is enforced by a logging filter before any log handler receives the
+      :class:`~logging.LogRecord`.  The data handed to your handler, the bytes
+      actually relayed by :class:`~aiosmtpd.handlers.Proxy`, and the live
+      protocol replies are unchanged; only the logging is affected.
+
+      When ``False`` (the default) logging behaves exactly as before.
+
+      When a complete message has been handed to the handler and the final
+      reply is sent, a structured record is emitted on ``mail.log`` with the
+      extra attributes ``smtp_event="message_result"``, ``smtp_bytes`` (the raw
+      number of bytes given to the handler for that delivery) and
+      ``smtp_code`` (the numeric reply code actually sent).  A half-received
+      message that is aborted or cleared never produces this record.  When a
+      :class:`~aiosmtpd.handlers.Proxy` relay receives the next hop's final
+      reply to a complete body, a corresponding record is emitted on
+      ``mail.debug`` with ``smtp_event="relay_result"``; its ``smtp_bytes`` is
+      the number of body octets actually relayed and ``smtp_code`` is the
+      numeric code the next hop really returned.
+
+      A :class:`~aiosmtpd.controller.Controller` accepts the same keyword and
+      forwards it to every :class:`SMTP` instance it creates::
+
+          controller = Controller(handler, redact_mail_trace=True)
 
    .. py:attribute:: loop
       :noindex:
