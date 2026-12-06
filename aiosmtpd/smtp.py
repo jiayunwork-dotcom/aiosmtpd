@@ -89,6 +89,12 @@ EMPTYBYTES = b''
 MISSING = _Missing.MISSING
 VALID_AUTHMECH = re.compile(r"[A-Z0-9_-]+\Z")
 
+# Replay-safe delivery (XREPLAY ESMTP MAIL parameter), see
+# aiosmtpd.handlers.Mailbox(replay_safe=True).
+XREPLAY_KEYWORD = "XREPLAY"
+# The identifier is 32 hexadecimal characters; comparison is case-insensitive.
+XREPLAY_ID_RE = re.compile(r"[0-9A-Fa-f]{32}\Z")
+
 # https://tools.ietf.org/html/rfc3207.html#page-3
 ALLOWED_BEFORE_STARTTLS = {"NOOP", "EHLO", "STARTTLS", "QUIT"}
 
@@ -202,6 +208,9 @@ class Envelope:
         self.original_content: Optional[bytes] = None
         self.rcpt_tos: List[str] = []
         self.rcpt_options: List[str] = []
+        # Normalized (lowercase) 32-hex-char identifier from the XREPLAY MAIL
+        # parameter, or None when the parameter was not given.
+        self.replay_id: Optional[str] = None
 
 
 # This is here to enable debugging output when the -E option is given to the
@@ -472,6 +481,16 @@ class SMTP(asyncio.StreamReaderProtocol):
             return MISSING
         status = await hook(self, self.session, self.envelope, *args)
         return status
+
+    @property
+    def supports_xreplay(self) -> bool:
+        """Whether the handler offers the XREPLAY extension.
+
+        Handlers opt in by setting a truthy ``replay_safe`` attribute (see
+        :class:`aiosmtpd.handlers.Mailbox`).  When false, XREPLAY is treated
+        like any other unrecognized MAIL parameter.
+        """
+        return bool(getattr(self.event_handler, "replay_safe", False))
 
     @property
     def max_command_size_limit(self) -> int:
@@ -1326,6 +1345,30 @@ class SMTP(asyncio.StreamReaderProtocol):
                     '552 Error: message size exceeds fixed maximum message '
                     'size')
                 return
+        # Parse the XREPLAY replay-safety parameter at the protocol level so
+        # that it is not rejected as an unrecognized MAIL parameter when the
+        # handler offers the extension.  Whether XREPLAY is accepted at all is
+        # decided by the handler (see aiosmtpd.handlers.Mailbox).  A missing
+        # value, malformed identifier, or repeated occurrence is a syntax
+        # error (501).
+        replay_count = sum(
+            opt == XREPLAY_KEYWORD or opt.startswith(XREPLAY_KEYWORD + "=")
+            for opt in mail_options
+        )
+        if self.supports_xreplay and replay_count:
+            replay_id = params.pop(XREPLAY_KEYWORD, None)
+            if (
+                replay_count != 1
+                or not isinstance(replay_id, str)
+                or not XREPLAY_ID_RE.fullmatch(replay_id)
+            ):
+                await self.push(
+                    '501 Error: XREPLAY requires one 32-character '
+                    'hexadecimal identifier, e.g. '
+                    'XREPLAY=<32 hex chars>')
+                return
+            # Identifiers are compared case-insensitively.
+            self.envelope.replay_id = replay_id.lower()
         if len(params) > 0:
             await self.push(
                 '555 MAIL FROM parameters not recognized or not implemented')

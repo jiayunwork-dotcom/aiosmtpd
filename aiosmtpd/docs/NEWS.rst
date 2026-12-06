@@ -4,6 +4,21 @@
 
 .. towncrier release notes start
 
+Unreleased
+==========
+
+Added
+-----
+* ``aiosmtpd.handlers.Mailbox`` now accepts a ``replay_safe`` flag (default
+  ``False``).  When enabled the server advertises the ``XREPLAY`` ESMTP
+  extension and makes authenticated, identifier-tagged deliveries idempotent:
+  resending a message with the same authenticated login and ``XREPLAY``
+  identifier, identical envelope sender, recipient sequence and content
+  returns ``250`` without storing a second copy, while a mismatched resend
+  returns ``550``.  Replay state lives inside the Maildir, is safe across
+  concurrent local processes and process restarts, and
+  ``Mailbox.reset()`` clears both messages and replay records.
+
 1.4.6 (2024-05-18)
 ==================
 

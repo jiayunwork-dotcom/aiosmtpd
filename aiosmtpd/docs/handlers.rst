@@ -304,6 +304,9 @@ The following built-in handlers can be imported from :mod:`aiosmtpd.handlers`:
 
       aiosmtpd -c aiosmtpd.handlers.Mailbox /home/myhome/Maildir
 
+   The constructor also accepts the keyword-only ``replay_safe`` flag
+   (defaulting to ``False``); see :ref:`replaysafe`.
+
 .. py:class:: Message
 
    This class is an :term:`abstract base class` (it must be subclassed)
@@ -428,6 +431,106 @@ We open up the mailbox again, and all three messages are waiting for us.
 Cleanup when we're done.
 
     >>> resources.close()
+
+
+.. _replaysafe:
+
+Replay-Safe Delivery (XREPLAY)
+==============================
+
+A client that never receives the final ``250`` reply to a ``DATA`` command
+cannot tell whether its message was delivered.  If it reconnects and resends,
+a plain Maildir handler stores the message a second time.  The
+``replay_safe`` flag makes such retries idempotent::
+
+    from aiosmtpd.controller import Controller
+    from aiosmtpd.handlers import Mailbox
+
+    handler = Mailbox('/path/to/maildir', replay_safe=True)
+    controller = Controller(
+        handler,
+        auth_callback=my_auth_callback,
+        auth_require_tls=False,
+    )
+    controller.start()
+
+When ``replay_safe`` is true the server advertises the ``XREPLAY`` ESMTP
+extension in its ``EHLO`` response.  An authenticated client then tags a
+message with a client-chosen identifier on the ``MAIL`` command::
+
+    MAIL FROM:<anne@example.com> XREPLAY=0123456789abcdef0123456789abcdef
+
+The identifier must be exactly 32 hexadecimal characters; comparison is
+case-insensitive.  A missing value, a malformed identifier or a repeated
+``XREPLAY`` parameter is rejected with ``501``.  The extension can only be
+used after successful ``AUTH``: the session's ``auth_data`` must be a
+:class:`~aiosmtpd.smtp.LoginPassword` whose ``login`` is a non-empty
+``bytes`` value, otherwise the ``MAIL`` command is rejected with ``530``.
+When ``replay_safe`` is false (the default), everything behaves exactly as
+before, and mail sent without an ``XREPLAY`` parameter is also unaffected.
+
+A delivery is identified by the pair (authenticated ``login`` bytes,
+identifier).  On the first complete ``DATA`` the handler stores one ordinary
+:class:`~mailbox.Maildir` message containing the exact received
+``Envelope.original_content`` bytes and replies ``250``.  It also records,
+next to the Maildir, the envelope sender, the ordered successful-``RCPT``
+recipient sequence (including duplicates) and a hash of the raw content.
+
+If the same authenticated login resends the same identifier:
+
+* identical sender, recipient sequence **and** content -> the handler
+  replies ``250`` without adding another message, so the Maildir still
+  contains exactly one copy;
+* any of the three differs -> the handler replies ``550`` and the original
+  message is left untouched.
+
+The ``Message-ID`` header is intentionally *not* used as an identifier;
+only the envelope data and the raw message bytes are compared.
+
+Delivery state is kept entirely inside the Maildir, so several server
+instances (including separate processes) may share one local Linux Maildir
+concurrently: an exclusive ``flock`` serializes their deliveries, and retries
+are deduplicated across all of them.  An ``RSET`` issued before ``DATA``, or
+a connection dropped while the body is still being received, never consumes
+an identifier because nothing is written before the complete message has
+been parsed.
+
+If local storage fails before a message has been delivered, the client
+receives ``451`` and may safely retry.  After a process is restarted and the
+Maildir reopened, messages that already became readable are still recognized
+from their records and retried as duplicates — even when the original ``250``
+reply was lost.  A delivery that never became a readable Maildir message can
+always be resent.
+
+Once every instance receiving mail into the Maildir has been stopped,
+calling :meth:`Mailbox.reset` removes all messages and all replay records,
+after which previously used identifiers become available again.
+
+Client usage
+------------
+
+A standard :class:`smtplib.SMTP` client only needs to authenticate and pass
+the extension parameter on the ``MAIL`` command, retrying the whole
+transaction (same identifier, same envelope and body) whenever it did not
+receive a final reply::
+
+    import smtplib
+
+    identifier = "0123456789abcdef0123456789abcdef"
+    with smtplib.SMTP("localhost", 8025) as client:
+        client.login("anne", "secret")
+        code, _ = client.docmd(
+            f"MAIL FROM:<anne@example.com> XREPLAY={identifier}"
+        )
+        if code != 250:
+            raise RuntimeError("MAIL rejected")
+        client.rcpt("bart@example.com")
+        client.data(message_bytes)        # 250 means stored (or a valid retry)
+
+Reusing the same ``identifier`` for a genuinely new message is only valid
+when at least one of the envelope sender, the recipient sequence or the
+content changes; such a resend is rejected with ``550`` rather than silently
+delivering a second, different message under the old identifier.
 
 
 .. _`the PROXY Protocol`: https://www.haproxy.com/blog/haproxy/proxy-protocol/
