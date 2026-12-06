@@ -155,6 +155,106 @@ full overview of the methods that handler classes may implement, see the
 section on :ref:`handler hooks <hooks>`.
 
 
+.. _tls_rotation:
+
+TLS and hot certificate rotation
+--------------------------------
+
+The TCP :class:`Controller` supports two TLS modes:
+
+* **Implicit SMTPS** -- pass ``ssl_context``; TLS is established right after
+  the TCP connection (the SMTP greeting is only sent after the handshake).
+* **STARTTLS** -- pass ``tls_context`` as an SMTP keyword; the connection
+  starts plaintext, EHLO advertises ``STARTTLS``, plaintext commands are
+  restricted until the upgrade, and the SMTP session is reset after the
+  handshake.
+
+Both contexts must be fully configured by the caller (certificate chain and
+private key loaded) and must be ``ssl.SSLContext`` instances with protocol
+``ssl.PROTOCOL_TLS_SERVER``.
+
+To rotate certificates and TLS settings (protocol versions, client-certificate
+verification, ...) without restarting the listener -- so clients that are in the
+middle of sending a message can finish it -- construct the controller with
+``rotate_tls=True``.  In that mode **exactly one** of ``ssl_context`` (SMTPS)
+or ``tls_context`` (STARTTLS) must be supplied; anything else raises
+:class:`ValueError` from the constructor.  Omitting ``rotate_tls`` or passing
+``False`` keeps the traditional behavior unchanged.
+
+At any time after :meth:`~Controller.start` you may call
+:meth:`~Controller.replace_tls_context` from a thread other than the
+controller's service thread:
+
+.. code-block:: python
+
+    import ssl
+    from aiosmtpd.controller import Controller
+    from aiosmtpd.handlers import Sink
+
+    def load_server_context(certfile: str, keyfile: str) -> ssl.SSLContext:
+        context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        context.check_hostname = False
+        context.load_cert_chain(certfile, keyfile)
+        return context
+
+    # --- SMTPS usage -------------------------------------------------------
+    smtps = Controller(
+        Sink(),
+        hostname="",
+        port=465,
+        ssl_context=load_server_context("/etc/ssl/smtp.crt",
+                                         "/etc/ssl/smtp.key"),
+        rotate_tls=True,
+    )
+    smtps.start()
+
+    # Later, e.g. from a certificate-renewal watcher / signal handler:
+    new_context = load_server_context("/etc/ssl/smtp-new.crt",
+                                       "/etc/ssl/smtp-new.key")
+    smtps.replace_tls_context(new_context)   # returns None on success
+
+    # --- STARTTLS usage -----------------------------------------------------
+    starttls = Controller(
+        Sink(),
+        hostname="",
+        port=587,
+        tls_context=load_server_context("/etc/ssl/submission.crt",
+                                         "/etc/ssl/submission.key"),
+        rotate_tls=True,
+        # require_starttls=True,   # optionally refuse plaintext commands
+    )
+    starttls.start()
+    starttls.replace_tls_context(
+        load_server_context("/etc/ssl/submission-new.crt",
+                             "/etc/ssl/submission-new.key")
+    )
+
+The replacement only affects handshakes started afterwards:
+
+* For SMTPS the generation is chosen when the TCP connection is accepted and
+  its TLS layer is created; for STARTTLS it is chosen when the ``STARTTLS``
+  command is handled (even if the plaintext connection has been open for a
+  long time).  A handshake that starts without a replacement in its window
+  uses the context that was active at its start; if a replacement overlaps the
+  handshake, any generation active during that window may be used.  A single
+  handshake always derives its certificate, allowed protocol versions and
+  client-certificate verification from one and the same context.
+* The listening address keeps accepting connections throughout a replacement.
+  A client that has connected but never sends its ``ClientHello`` cannot block
+  the swap; :meth:`~Controller.replace_tls_context` never waits on connections.
+* Sessions that already completed a handshake keep their connection and SMTP
+  state and continue on the generation their handshake was pinned to; the new
+  context is used by new handshakes only.
+* Concurrent calls to :meth:`~Controller.replace_tls_context` are serialized
+  into one order by an internal lock.  An invalid context (wrong type or
+  protocol) raises :class:`ValueError`; calling the method when rotation is
+  disabled, before :meth:`~Controller.start`, or after :meth:`~Controller.stop`
+  raises :class:`RuntimeError`.  In every error case the previously active
+  context is retained.
+
+Runnable examples for both modes live under ``examples/tls_rotation/``.
+
+
 Unix Socket-based Server
 ------------------------
 
@@ -489,6 +589,7 @@ Controller API
     *, \
     ready_timeout=DEFAULT_READY_TIMEOUT, \
     ssl_context=None, \
+    rotate_tls=False, \
     server_hostname=None, \
     server_kwargs=None, \
     **SMTP_parameters)
@@ -505,6 +606,19 @@ Controller API
         The :envvar:`AIOSMTPD_CONTROLLER_TIMEOUT` takes precedence over this parameter.
         See :attr:`ready_timeout` for more information.
     :type ready_timeout: float
+    :param ssl_context: Server TLS context for implicit SMTPS.
+        When ``rotate_tls=True`` this is the one allowed TLS context and it
+        may be replaced at runtime via :meth:`replace_tls_context`.
+    :type ssl_context: Optional[ssl.SSLContext]
+    :param rotate_tls: Enable hot replacement of the active TLS context with
+        :meth:`replace_tls_context`.  When true, exactly one of
+        ``ssl_context`` (SMTPS) or the SMTP keyword ``tls_context``
+        (STARTTLS) must be provided, and it must be an
+        :class:`ssl.SSLContext` whose protocol is
+        :data:`ssl.PROTOCOL_TLS_SERVER`; otherwise the constructor raises
+        :class:`ValueError`.  Defaults to false, preserving the traditional
+        behavior.  See :ref:`tls_rotation` for the full semantics.
+    :type rotate_tls: bool
 
     Other parameters are defined in the :class:`BaseController` class.
 
@@ -620,6 +734,32 @@ Controller API
 
         Stop the server and the event loop, and cancel all tasks
         via :meth:`~BaseController.cancel_tasks`.
+
+    .. method:: replace_tls_context(context) -> None
+
+        Hot-swap the active server TLS context.  Only available when the
+        controller was constructed with ``rotate_tls=True``; call it from a
+        thread other than the controller's service thread (it is also safe
+        from any thread).
+
+        :param context: A fully configured :class:`ssl.SSLContext` with
+            protocol :data:`ssl.PROTOCOL_TLS_SERVER`; the caller must have
+            loaded the certificate chain and private key and must not modify
+            the context after handing it over.
+        :type context: ssl.SSLContext
+
+        :return: ``None`` on success.
+        :raises ValueError: if *context* is not an :class:`ssl.SSLContext`
+            or its protocol is not :data:`ssl.PROTOCOL_TLS_SERVER`.
+        :raises RuntimeError: if rotation is disabled, the listener has not
+            been started yet, or it has already been stopped.
+
+        Both error cases leave the previously active context in place.
+        Concurrent replacements are serialized.  New handshakes use the
+        newest generation resolved at their start point (TCP accept for
+        SMTPS, ``STARTTLS`` command for STARTTLS); in-flight and completed
+        sessions keep using the generation their handshake was pinned to.
+        See :ref:`tls_rotation` for details and examples.
 
 
 .. class:: UnixSocketController(\

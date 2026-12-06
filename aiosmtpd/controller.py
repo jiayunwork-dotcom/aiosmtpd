@@ -89,6 +89,110 @@ def _server_to_client_ssl_ctx(server_ctx: ssl.SSLContext) -> ssl.SSLContext:
     return client_ctx
 
 
+def _validate_server_tls_context(context: Any) -> ssl.SSLContext:
+    """
+    Validate a caller-supplied server TLS context used for hot rotation.
+
+    The context must be a real :class:`ssl.SSLContext` whose protocol is
+    :data:`ssl.PROTOCOL_TLS_SERVER`.  The caller is responsible for loading
+    the certificate chain (and, if desired, client CA / protocol limits)
+    before handing the context to the controller; the controller never
+    mutates a context and never changes it after installation.
+
+    :raises ValueError: if *context* is not an :class:`ssl.SSLContext` or
+        its protocol is not :data:`ssl.PROTOCOL_TLS_SERVER`.
+    """
+    if not isinstance(context, ssl.SSLContext):
+        raise ValueError(
+            "TLS rotation requires an ssl.SSLContext instance, got "
+            f"{type(context).__name__!r}"
+        )
+    if context.protocol != ssl.PROTOCOL_TLS_SERVER:
+        raise ValueError(
+            "TLS rotation requires an SSLContext with protocol "
+            f"ssl.PROTOCOL_TLS_SERVER ({ssl.PROTOCOL_TLS_SERVER!r}), "
+            f"got protocol {context.protocol!r}"
+        )
+    return context
+
+
+class _TLSContextHolder:
+    """
+    Thread-safe holder of the currently active TLS context generation.
+
+    Reads happen on the event-loop thread while an SSL layer is created
+    (when an SMTPS connection is accepted or a STARTTLS command is handled),
+    whereas replacements are invoked from arbitrary non-service threads via
+    :meth:`Controller.replace_tls_context`.  The lock serializes the
+    generations into one total order and ensures every reader observes a
+    fully installed context.
+    """
+
+    __slots__ = ("_lock", "_context", "version")
+
+    def __init__(self, context: ssl.SSLContext) -> None:
+        self._lock = threading.Lock()
+        self._context = context
+        # Monotonic generation counter; the initial context is generation 0.
+        self.version: int = 0
+
+    def current(self) -> ssl.SSLContext:
+        with self._lock:
+            return self._context
+
+    def replace(self, context: ssl.SSLContext) -> int:
+        """Install a new generation; return its (1-based) version."""
+        with self._lock:
+            self._context = context
+            self.version += 1
+            return self.version
+
+
+class _RotatingServerSSLContext(ssl.SSLContext):
+    """
+    An :class:`ssl.SSLContext` that delegates ``wrap_bio()`` to the context
+    generation active when an SSL handshake layer is constructed.
+
+    Both ``loop.create_server(ssl=...)`` (implicit SMTPS) and
+    :class:`asyncio.sslproto.SSLProtocol` (STARTTLS) only ever invoke
+    ``wrap_bio()`` on the context object they receive.  Passing this proxy
+    therefore lets a single, long-lived listening endpoint serve whichever
+    real context was installed by the most recent
+    :meth:`Controller.replace_tls_context` at the start of each handshake.
+
+    Every ``wrap_bio()`` call resolves exactly one real context and builds
+    the :class:`ssl.SSLObject` from it, so a given handshake's certificate,
+    allowed protocol versions and client-certificate verification all come
+    from the same generation.  Connections which already created their
+    SSL object keep using their pinned generation for their whole lifetime.
+    """
+
+    def __new__(cls, holder: _TLSContextHolder) -> "_RotatingServerSSLContext":
+        # ssl.SSLContext.__new__() consumes the protocol as its first
+        # positional argument, so the holder must not be forwarded to it.
+        return super().__new__(cls, ssl.PROTOCOL_TLS_SERVER)
+
+    def __init__(self, holder: _TLSContextHolder) -> None:
+        self._tls_holder = holder
+
+    def wrap_bio(  # type: ignore[override]
+        self,
+        incoming: ssl.MemoryBIO,
+        outgoing: ssl.MemoryBIO,
+        server_side: bool = False,
+        server_hostname: Optional[str] = None,
+        session: Optional[ssl.SSLSession] = None,
+    ) -> ssl.SSLObject:
+        context = self._tls_holder.current()
+        return context.wrap_bio(
+            incoming,
+            outgoing,
+            server_side=server_side,
+            server_hostname=server_hostname,
+            session=session,
+        )
+
+
 class _FakeServer(asyncio.StreamReaderProtocol):
     """
     Returned by _factory_invoker() in lieu of an SMTP instance in case
@@ -404,11 +508,22 @@ class InetMixin(BaseController, metaclass=ABCMeta):
         Does NOT actually start the protocol object itself;
         _factory_invoker() is only called upon fist connection attempt.
         """
+        # When TLS rotation is enabled for implicit SMTPS, the listener is
+        # handed the delegating proxy instead of a fixed context; the proxy
+        # resolves the active generation per connection.  For every other
+        # configuration this is exactly self.ssl_context (possibly None).
+        ssl_context: Optional[ssl.SSLContext] = self.ssl_context
+        rotating_context = getattr(self, "_tls_rotating_context", None)
+        if (
+            rotating_context is not None
+            and getattr(self, "_tls_mode", None) == "smtps"
+        ):
+            ssl_context = rotating_context
         return self.loop.create_server(
             self._factory_invoker,
             host=self.hostname,
             port=self.port,
-            ssl=self.ssl_context,
+            ssl=ssl_context,
         )
 
     def _trigger_server(self):
@@ -474,6 +589,138 @@ class UnixSocketMixin(BaseController, metaclass=ABCMeta):  # pragma: no-unixsock
 @public
 class Controller(InetMixin, BaseThreadedController):
     """Provides a multithreaded controller that listens on an INET endpoint"""
+
+    def __init__(
+        self,
+        handler: Any,
+        hostname: Optional[str] = None,
+        port: int = 8025,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+        *,
+        ready_timeout: float = DEFAULT_READY_TIMEOUT,
+        ssl_context: Optional[ssl.SSLContext] = None,
+        rotate_tls: bool = False,
+        server_hostname: Optional[str] = None,
+        **SMTP_parameters,
+    ):
+        super().__init__(
+            handler,
+            hostname,
+            port,
+            loop,
+            ready_timeout=ready_timeout,
+            ssl_context=ssl_context,
+            server_hostname=server_hostname,
+            **SMTP_parameters,
+        )
+        # Hot TLS rotation state.  All attributes are initialized here so
+        # that code paths shared with the non-rotating configuration (and
+        # with other controller subclasses) can rely on their presence.
+        self._rotate_tls_enabled: bool = bool(rotate_tls)
+        self._tls_switch_lock: threading.Lock = threading.Lock()
+        self._tls_holder: Optional[_TLSContextHolder] = None
+        self._tls_rotating_context: Optional[_RotatingServerSSLContext] = None
+        self._tls_mode: Optional[Literal["smtps", "starttls"]] = None
+        if rotate_tls:
+            self._configure_tls_rotation()
+
+    def _configure_tls_rotation(self) -> None:
+        """
+        Validate the rotation configuration and install the delegation layer.
+
+        Exactly one of ``ssl_context`` (implicit SMTPS) and the SMTP-level
+        ``tls_context`` (STARTTLS) must be supplied, and it must be a
+        server-side ``SSLContext``.  The caller has already loaded certificate
+        and private key into the context; the controller only keeps a
+        reference and never modifies it.
+        """
+        assert self._rotate_tls_enabled
+        ssl_context = self.ssl_context
+        tls_context = self.SMTP_kwargs.get("tls_context")
+        ssl_provided = ssl_context is not None
+        tls_provided = tls_context is not None
+        if ssl_provided == tls_provided:
+            # Both are None (neither provided) or both are not None.
+            raise ValueError(
+                "rotate_tls=True requires exactly one TLS context: "
+                "pass ssl_context=<SSLContext> for implicit SMTPS or "
+                "tls_context=<SSLContext> as an SMTP keyword for STARTTLS"
+            )
+        initial_context = ssl_context if ssl_provided else tls_context
+        assert initial_context is not None
+        _validate_server_tls_context(initial_context)
+
+        holder = _TLSContextHolder(initial_context)
+        rotating_context = _RotatingServerSSLContext(holder)
+        self._tls_holder = holder
+        self._tls_rotating_context = rotating_context
+
+        if ssl_provided:
+            # Implicit SMTPS: the listening socket stays bound to the same
+            # endpoint for the controller's whole lifetime; the proxy is the
+            # ssl= argument of create_server() and resolves the active
+            # generation for every newly accepted connection.
+            self._tls_mode = "smtps"
+        else:
+            # STARTTLS: every SMTP instance is created with the proxy as its
+            # tls_context.  The proxy resolves the active generation when
+            # smtp_STARTTLS() builds the SSL layer (i.e. at STARTTLS command
+            # time), regardless of how long the plaintext connection has
+            # already been open.
+            self._tls_mode = "starttls"
+            self.SMTP_kwargs["tls_context"] = rotating_context
+
+    def replace_tls_context(self, context: ssl.SSLContext) -> None:
+        """
+        Hot-swap the TLS context used by subsequent handshakes.
+
+        This method is intended to be called from a thread other than the
+        controller's service thread (e.g. a certificate-rotation watcher).
+        It never closes the listening socket, never touches connections that
+        have already completed a handshake, and never waits for clients that
+        are slow to send their ClientHello; established sessions keep their
+        connection and SMTP state and continue to use the context their
+        handshake was pinned to.
+
+        The replacement is serialized with other replacements via a lock, so
+        concurrent calls are linearized into a single order.
+
+        :param context: A fully configured server-side
+            :class:`ssl.SSLContext` (certificate chain and private key loaded
+            by the caller) with protocol
+            :data:`ssl.PROTOCOL_TLS_SERVER`.  The controller does not modify
+            it after installation.
+        :return: ``None`` on success.
+        :raises ValueError: if *context* is not an :class:`ssl.SSLContext`
+            or its protocol is not :data:`ssl.PROTOCOL_TLS_SERVER`.  The
+            previously active context is retained.
+        :raises RuntimeError: if rotation was not enabled with
+            ``rotate_tls=True``, or the controller has not been started yet
+            or has already been stopped.  The previously active context is
+            retained.
+        """
+        if not self._rotate_tls_enabled or self._tls_holder is None:
+            raise RuntimeError(
+                "TLS context rotation is not enabled for this Controller; "
+                "construct it with rotate_tls=True to use "
+                "replace_tls_context()"
+            )
+        # Validate before taking the switch lock so an invalid replacement
+        # neither queues behind nor disturbs a concurrent rotation.
+        _validate_server_tls_context(context)
+        with self._tls_switch_lock:
+            if self.server is None:
+                raise RuntimeError(
+                    "Cannot replace TLS context: the controller's listener "
+                    "is not running (not started yet or already stopped)"
+                )
+            self._tls_holder.replace(context)
+            if self._tls_mode == "smtps":
+                # Expose the newest real context as the controller's
+                # ssl_context attribute while the listener keeps using the
+                # delegation proxy installed at construction.
+                self.ssl_context = context
+        return None
 
     def _trigger_server(self):
         # Prevent confusion on which _trigger_server() to invoke.

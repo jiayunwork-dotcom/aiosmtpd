@@ -9,6 +9,20 @@ Unreleased
 
 Added
 -----
+* The threaded TCP ``Controller`` gained optional hot TLS rotation: construct
+  it with ``rotate_tls=True`` and exactly one server context (``ssl_context``
+  for implicit SMTPS or the SMTP keyword ``tls_context`` for STARTTLS), both
+  required to be an ``ssl.SSLContext`` with protocol
+  ``ssl.PROTOCOL_TLS_SERVER`` (otherwise ``ValueError``).  The new
+  ``Controller.replace_tls_context(context)`` method swaps the active
+  generation from any non-service thread without restarting the listener or
+  disturbing established sessions; new handshakes pin the generation active
+  at their start point (TCP connect for SMTPS, the ``STARTTLS`` command for
+  STARTTLS), while concurrent replacements are serialized and invalid or
+  illegal calls leave the previous setting intact (``ValueError`` /
+  ``RuntimeError``).  Omitting ``rotate_tls`` or passing ``False`` preserves
+  the previous behavior.  See ``examples/tls_rotation/`` for SMTPS and
+  STARTTLS usage.
 * ``aiosmtpd.handlers.Mailbox`` now accepts a ``replay_safe`` flag (default
   ``False``).  When enabled the server advertises the ``XREPLAY`` ESMTP
   extension and makes authenticated, identifier-tagged deliveries idempotent:
