@@ -321,6 +321,167 @@ The difference is only in how to access the server, i.e., through a Unix Socket 
 We'll leave out the details for you to figure it out yourself.
 
 
+.. _graceful-shutdown:
+
+Graceful shutdown (stopping for maintenance)
+============================================
+
+When the mail receiver is stopped for maintenance, a message that has already
+been fully received and handed to the handler (i.e. an in-progress
+:meth:`~aiosmtpd.handlers.MessageBase.handle_DATA` call) must still be
+processed to completion.  Both controller families implement the same
+*round-aware* shutdown contract:
+
+* Each ``start()`` / ``begin()`` creates a new **listening round** with its
+  own registry of SMTP sessions.  Shutdown of a round only touches the
+  sessions that belong to that round; a shared event loop or another
+  controller is never affected.
+* As soon as the stop request takes effect on the event loop, the listening
+  socket is closed: no new session is accepted and no new ``handle_DATA``
+  call starts.
+* A session whose ``handle_DATA`` is already running is **not cancelled**.
+  Its client transport is closed immediately so the sender observes the
+  disconnect promptly, while the handler coroutine keeps running until it
+  returns or raises.  The final SMTP reply is then suppressed because the
+  connection is already gone.
+* Every other session task is cancelled at most once (sessions that had
+  already disconnected and are finishing their cancellation cleanup are
+  only awaited, never cancelled again), and the shutdown waits for all
+  session tasks to finish.  An exception raised by one handler does not
+  prevent the other sessions from being cleaned up.
+* A custom :meth:`~aiosmtpd.controller.BaseController.factory` returning an
+  :class:`~aiosmtpd.smtp.SMTP` subclass is tracked exactly like the default
+  factory product.
+
+Threaded controllers
+--------------------
+
+For :class:`Controller` and :class:`UnixSocketController`,
+:meth:`~aiosmtpd.controller.BaseThreadedController.stop` is synchronous and returns **only after**
+the round's connections, session tasks, listener thread and event loop have
+all ended.  Overlapping ``stop()`` calls from several threads wait on the
+same shutdown.  Calling ``stop()`` from the controller's own listener thread
+raises :class:`RuntimeError` (the call would otherwise wait for the thread it
+runs on); call it from another thread, or use an unthreaded controller if you
+drive the loop yourself.  After a successful stop, ``stop(no_assert=True)``
+is a no-op (a plain ``stop()`` still raises :class:`AssertionError`, matching
+the historical "not running" check).
+
+A typical maintenance drain uses a handler whose ``handle_DATA`` waits on a
+gate that the maintenance procedure releases after initiating the stop:
+
+.. code-block:: python
+
+    import asyncio
+    import threading
+
+    from aiosmtpd.controller import Controller
+    from aiosmtpd.handlers import AsyncMessage
+
+
+    class MaintenanceAudit(AsyncMessage):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()   # a message reached handle_DATA
+            self.release = threading.Event()   # set when maintenance allows
+            self.delivered = threading.Event()
+            self.messages = []
+
+        async def handle_message(self, message):
+            self.entered.set()
+            loop = asyncio.get_running_loop()
+            # Block the handler without tying the gate to a particular loop;
+            # an asyncio.Event created inside the handler works just as well.
+            await loop.run_in_executor(None, self.release.wait)
+            self.messages.append(message)
+            self.delivered.set()
+
+
+    handler = MaintenanceAudit()
+    controller = Controller(handler, port=8025)
+    controller.start()
+
+    # ... send mail; the sender's DATA transaction is in flight ...
+    assert handler.entered.wait(10)
+
+    # Initiate the maintenance stop from a different thread.  stop() blocks
+    # until the already-accepted message has been processed:
+    controller.stop()
+
+    # If stop() was triggered while a handler was still blocked on an
+    # external resource, release that resource first; stop() then returns
+    # only after handle_DATA has completed (or raised).
+    handler.release.set()
+    assert handler.delivered.wait(10)
+
+Note that the client receives the disconnect as soon as the shutdown closes
+its connection -- it does not have to wait for the slow handler -- while the
+handler itself is allowed to finish.
+
+Unthreaded controllers
+----------------------
+
+For :class:`UnthreadedController` and
+:class:`UnixSocketUnthreadedController` you own the event loop, so the
+shutdown never stops the loop and never touches other controllers sharing
+it.  The three entry points cooperate around a single shared finalization:
+
+* :meth:`~aiosmtpd.controller.BaseUnthreadedController.end` schedules the shutdown on the loop
+  when the loop is running and returns immediately; when the loop is not
+  running it runs finalization to completion and only then returns.
+* :meth:`~aiosmtpd.controller.BaseUnthreadedController.finalize` is awaitable and waits for the
+  same shared finalization.  Concurrent callers share one task; cancelling
+  one awaiting caller does not cancel the shutdown itself.
+* :attr:`~aiosmtpd.controller.BaseUnthreadedController.ended` (a :class:`threading.Event`) stays
+  clear until the whole drain has finished and is then set.  Overlapping
+  ``end()`` calls never clear it.  Calling ``end()`` or ``finalize()`` again
+  after completion has no effect, and :meth:`~aiosmtpd.controller.BaseUnthreadedController.begin`
+  may then start a new round on the same loop.  Calling ``begin()`` while the
+  previous finalization is still in progress raises :class:`RuntimeError`.
+
+The recommended pattern when the loop runs in its own thread is:
+
+.. code-block:: python
+
+    import asyncio
+    import threading
+
+    from aiosmtpd.controller import UnthreadedController
+    from aiosmtpd.handlers import Sink
+
+
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    controller = UnthreadedController(Sink(), loop=loop, port=8025)
+    controller.begin()   # call before (or while) the loop is not running
+    # ... serve mail ...
+
+    # Arrange the graceful shutdown on the loop thread:
+    loop.call_soon_threadsafe(controller.end)
+    if controller.ended.wait(30):       # optional: wait for the drain
+        print("controller round fully stopped")
+
+    # The shared loop is still running; other controllers on the same loop
+    # keep serving.  When you are done with the loop itself:
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join()
+    loop.close()
+
+If you need to await the shutdown from another thread, use:
+
+.. code-block:: python
+
+    future = asyncio.run_coroutine_threadsafe(controller.finalize(), loop)
+    future.result(timeout=30)
+
+Do **not** use :meth:`~aiosmtpd.controller.BaseController.cancel_tasks` for a graceful
+maintenance stop: it cancels *every* task on the loop (including tasks of
+other controllers) and stops the loop.  It remains available as a blunt
+last-resort cleanup helper.
+
+
 .. _enablesmtputf8:
 
 Enabling SMTPUTF8
@@ -612,14 +773,23 @@ Controller API
     .. method:: stop(no_assert=False) -> None
 
         :param no_assert: If ``True``, skip the assertion step so an ``AssertionError`` will
-            not be raised if thread had not been started successfully.
+            not be raised if thread had not been started successfully (or has
+            already been stopped).
         :type no_assert: bool
 
         :raises AssertionError: if this method is called before
             :meth:`start` is called successfully *AND* ``no_assert=False``
+        :raises RuntimeError: if called from the controller's own listener
+            thread
 
-        Stop the server and the event loop, and cancel all tasks
-        via :meth:`~BaseController.cancel_tasks`.
+        Gracefully stop the current listening round.  The listener is closed
+        first, in-flight ``handle_DATA`` callbacks are allowed to finish
+        (clients are disconnected promptly), all of this round's session
+        tasks are awaited, and the listener thread and event loop are torn
+        down.  The method returns only after all of that has completed;
+        overlapping calls share the same shutdown.  See
+        :ref:`Graceful shutdown <graceful-shutdown>` for the full contract
+        and usage patterns.
 
 
 .. class:: UnixSocketController(\
@@ -706,17 +876,38 @@ Controller API
     .. py:method:: finalize
         :async:
 
-        Perform orderly closing of the server listener.
-        If you need to close the server from a non-async function,
-        you can use the :meth:`~UnthreadedController.end` method instead.
+        Perform orderly closing of the server listener and drain this
+        round's SMTP sessions (waiting for in-flight ``handle_DATA``
+        callbacks).  All concurrent callers share one finalization task;
+        cancelling an awaiter does not abort the shutdown.
 
-        Upon completion of this method, the :attr:`ended` attribute will be ``set()``.
+        Upon completion of this method, the :attr:`ended` attribute will be
+        ``set()`` and :meth:`begin` may be called again on the same loop.
+        If the round was never begun or has already been finalized, this is
+        a no-op.
+
+        .. note::
+
+            This is an async method; await it from an async context running
+            on the controller's loop, use
+            ``loop.run_coroutine_threadsafe(controller.finalize(), loop)``
+            if the loop runs in another thread, or
+            ``loop.run_until_complete(controller.finalize())`` if the loop
+            has stopped.
 
     .. py:method:: end
 
-        This is a convenience method that will asynchronously invoke the
-        :meth:`finalize` method.
-        This method non-async, and thus is callable from non-async functions.
+        This is a convenience method that arranges the shared
+        :meth:`finalize` shutdown from synchronous code.  When the loop is
+        running the finalization is scheduled on the loop thread and the
+        method returns immediately (wait on :attr:`ended` or await
+        :meth:`finalize` for completion); when the loop is not running it
+        runs finalization to completion before returning.
+
+        Overlapping calls share a single finalization and never clear
+        :attr:`ended` while it is in progress.  After completion, calling
+        ``end()`` again has no effect; calling :meth:`begin` while the
+        previous finalization is still running raises :class:`RuntimeError`.
 
         .. note::
 

@@ -377,6 +377,27 @@ class SMTP(asyncio.StreamReaderProtocol):
         self.envelope: Optional[Envelope] = None
         self.transport: Optional[asyncio.BaseTransport] = None
         self._handler_coroutine: Optional[asyncio.Task[None]] = None
+        # Controller-driven graceful-shutdown coordination.
+        # ``_in_data_handler`` is True while the DATA handler hook (including
+        # the legacy process_message() fallback) is executing.  Such a
+        # callback owns an already-accepted message and must run to
+        # completion even when the controller is stopping.
+        self._in_data_handler: bool = False
+        # True once this session's task has been asked to cancel (by the
+        # peer disconnecting, QUIT, or the controller).  Used to ensure the
+        # task is never cancelled more than once.
+        self._handler_cancel_requested: bool = False
+        # Number of times ``Task.cancel()`` was actually invoked on the
+        # session task (at most once per session in the coordinated paths).
+        self._handler_cancel_count: int = 0
+        # When the controller closes this session's transport as part of a
+        # shutdown but the DATA handler is still in flight, connection_lost()
+        # must not cancel the session task.
+        self._preserve_handler_task: bool = False
+        # Set by the controller while its round is being wound down; push()
+        # uses it (together with the transport state) to avoid writing
+        # replies onto a connection that the shutdown has already closed.
+        self._controller_draining: bool = False
         if not auth_require_tls and auth_required:
             warn("Requiring AUTH while not requiring TLS "
                  "can lead to security vulnerabilities!")
@@ -544,6 +565,25 @@ class SMTP(asyncio.StreamReaderProtocol):
             self._handler_coroutine = self.loop.create_task(
                 self._handle_client())
 
+    def _request_handler_cancel(self) -> None:
+        """
+        Cancel the per-connection ``_handle_client()`` task at most once.
+
+        A session can be asked to stop by several paths (peer EOF,
+        ``connection_lost()``, the QUIT command, or the controller's
+        shutdown).  Cancellation is only requested the first time; later
+        calls are no-ops so that a session already winding down its
+        cancellation cleanup is never cancelled again.  Callers that need to
+        wait for that cleanup simply await the task afterwards.
+        """
+        if self._handler_cancel_requested:
+            return
+        self._handler_cancel_requested = True
+        task = self._handler_coroutine
+        if task is not None and not task.done():
+            self._handler_cancel_count += 1
+            task.cancel()
+
     def connection_lost(self, error: Optional[Exception]) -> None:
         assert self.session is not None
         log.info('%r connection lost', self.session.peer)
@@ -558,14 +598,20 @@ class SMTP(asyncio.StreamReaderProtocol):
             self._original_transport.close()
         super().connection_lost(error)
         assert self._handler_coroutine is not None
-        self._handler_coroutine.cancel()
+        if not self._preserve_handler_task:
+            # The connection went away (or the controller closed it for a
+            # non-DATA session); stop the session's command loop.  When the
+            # controller's shutdown disconnects a session whose handle_DATA is
+            # still running, _preserve_handler_task is set so that the
+            # already-started callback is allowed to finish.
+            self._request_handler_cancel()
         self.transport = None
 
     def eof_received(self) -> Optional[bool]:
         assert self.session is not None
         log.info('%r EOF received', self.session.peer)
         assert self._handler_coroutine is not None
-        self._handler_coroutine.cancel()
+        self._request_handler_cancel()
         if self.session.ssl is not None:
             # If STARTTLS was issued, return False, because True has no effect
             # on an SSL transport and raises a warning. Our superclass has no
@@ -613,6 +659,22 @@ class SMTP(asyncio.StreamReaderProtocol):
         else:
             response = status
         assert isinstance(response, bytes)
+        if self._controller_draining:
+            # The controller is winding this round down and has closed (or is
+            # closing) this session's transport -- notably while an
+            # already-started handle_DATA() callback is still running.  Once
+            # the connection is gone there is no peer left to receive the
+            # reply, so do not write (or drain) onto the dead transport.  The
+            # flag-gate keeps this check inactive for plain unit-test doubles
+            # and for ordinary sessions.
+            transport = self.transport
+            if transport is None or transport.is_closing():
+                log.debug(
+                    "%r <<< suppress reply on closed connection: %r",
+                    self.session.peer if self.session is not None else None,
+                    response,
+                )
+                return
         self._writer.write(response + b"\r\n")
         assert self.session is not None
         log.debug("%r << %r", self.session.peer, response)
@@ -916,7 +978,7 @@ class SMTP(asyncio.StreamReaderProtocol):
             status = await self._call_handler_hook('QUIT')
             await self.push('221 Bye' if status is MISSING else status)
             assert self._handler_coroutine is not None
-            self._handler_coroutine.cancel()
+            self._request_handler_cancel()
             assert self.transport is not None
             self.transport.close()
 
@@ -1557,30 +1619,39 @@ class SMTP(asyncio.StreamReaderProtocol):
         self.envelope.content = content
         self.envelope.original_content = original_content
 
-        # Call the new API first if it's implemented.
-        if "DATA" in self._handle_hooks:
-            status = await self._call_handler_hook('DATA')
-        else:
-            # Backward compatibility.
-            status = MISSING
-            if hasattr(self.event_handler, 'process_message'):
-                warn('Use handler.handle_DATA() instead of .process_message()',
-                     DeprecationWarning)
-                assert self.session is not None
-                args = (self.session.peer, self.envelope.mail_from,
-                        self.envelope.rcpt_tos, self.envelope.content)
-                if asyncio.iscoroutinefunction(
-                        self.event_handler.process_message):
-                    status = await self.event_handler.process_message(*args)
-                else:
-                    status = self.event_handler.process_message(*args)
-                # The deprecated API can return None which means, return the
-                # default status.  Don't worry about coverage for this case as
-                # it's a deprecated API that will go away after 1.0.
-                if status is None:                  # pragma: nocover
-                    status = MISSING
-        self._set_post_data_state()
-        await self.push('250 OK' if status is MISSING else status)
+        # The complete message has been received and is now handed to the
+        # handler.  Flag the session as being inside DATA handling so that a
+        # controller shutdown treats this callback as protected: its task is
+        # not cancelled, and the connection is closed only to signal the
+        # client that the server is going away.
+        self._in_data_handler = True
+        try:
+            # Call the new API first if it's implemented.
+            if "DATA" in self._handle_hooks:
+                status = await self._call_handler_hook('DATA')
+            else:
+                # Backward compatibility.
+                status = MISSING
+                if hasattr(self.event_handler, 'process_message'):
+                    warn('Use handler.handle_DATA() instead of .process_message()',
+                         DeprecationWarning)
+                    assert self.session is not None
+                    args = (self.session.peer, self.envelope.mail_from,
+                            self.envelope.rcpt_tos, self.envelope.content)
+                    if asyncio.iscoroutinefunction(
+                            self.event_handler.process_message):
+                        status = await self.event_handler.process_message(*args)
+                    else:
+                        status = self.event_handler.process_message(*args)
+                    # The deprecated API can return None which means, return the
+                    # default status.  Don't worry about coverage for this case as
+                    # it's a deprecated API that will go away after 1.0.
+                    if status is None:                  # pragma: nocover
+                        status = MISSING
+            self._set_post_data_state()
+            await self.push('250 OK' if status is MISSING else status)
+        finally:
+            self._in_data_handler = False
 
     # Commands that have not been implemented.
     async def smtp_EXPN(self, arg: str):
